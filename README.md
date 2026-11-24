@@ -1,0 +1,67 @@
+# BeforeEmpty
+
+A tiny Windows 11 tray app that shows the battery of your wireless peripherals (earbuds with left / right / case, headphones, mice, keyboards, controllers) so you see it **before it's empty**.
+
+<p>
+  <img src="docs/dark.png" alt="BeforeEmpty flyout, dark theme" width="360">
+  <img src="docs/light.png" alt="BeforeEmpty flyout, light theme" width="360">
+</p>
+
+- Native Win32 + Direct2D, one ~450 KB `.exe`, no installer, no runtime, no admin rights, no network, no telemetry.
+- **Zero work while idle**: nothing is polled. Devices are read only when you open the panel (or press Refresh).
+- Looks like it shipped with Windows 11: Quick Settings–style panel, follows light / dark mode, your accent colour, transparency, high contrast and per-monitor DPI.
+- Honest readings: an accent-coloured meter was read just now; a grey meter shows a remembered value with *"Last read 14:05"*. Old values are never shown as current.
+- Accessible: full keyboard navigation, focus rings, every row is announced by Narrator as a sentence.
+
+## Download
+
+Grab `BeforeEmpty.exe` from the [latest release](../../releases/latest) and run it. The battery icon appears in the notification area (drag it out of the overflow `^` if you want it always visible).
+
+The exe is not code-signed, so SmartScreen may warn on first run (**More info → Run anyway**). You can build it yourself instead (below).
+
+**Start with Windows (optional):** press `Win + R`, type `shell:startup`, and put a shortcut to `BeforeEmpty.exe` there.
+
+## What it can read
+
+| Device | How | Notes |
+|---|---|---|
+| Any paired Bluetooth device that reports its battery to Windows (mice, keyboards, headphones, controllers…) | Windows device properties (same source as *Settings › Bluetooth & devices*) | automatic |
+| Bluetooth LE devices with the standard Battery Service | GATT read of Battery Level (0x2A19), uncached | read-only; skipped for HID-over-GATT mice/keyboards Windows already reports |
+| True-wireless earbuds: **Left / Right** | two Battery Services labelled left/right (GATT Presentation Format 0x010D / 0x010E) | e.g. Qualcomm-based earbuds |
+| Earbuds **case** (and L/R) | Google Fast Pair battery data in BLE advertisements | passive listening, only while the panel is open, paired devices only |
+| USB / 2.4 GHz receivers that publish the standard **HID Battery Strength** value | standard HID *Get Report* (Generic Device Controls 0x06 / 0x20) | read-only, once per open |
+| ATK 2.4 GHz receivers (mouse `373B:10F0`, keyboard V75X `320F:5088`) | built-in vendor profile: one fixed read request each | see `src/main.cpp` (`MouseWork`, `KbWork`) |
+
+Receivers that use a proprietary protocol and don't publish the standard battery value (for example Logitech Unifying/Bolt, Razer) are not supported yet. Contributions of other **read-only** vendor profiles are welcome.
+
+Devices not connected for more than 7 days are hidden, and so are devices that never reported a battery level.
+
+## Safety
+
+BeforeEmpty never writes settings to a device. The only things it ever sends are read requests: GATT reads, standard HID *Get Report* for the battery value, and the two fixed ATK read frames. Nothing leaves your PC. The last readings are cached in `%LOCALAPPDATA%\BeforeEmpty\state.txt` so the panel can show "last read" values.
+
+## Use
+
+- **Click** the tray icon (or select it and press **Enter**) to open the panel; click outside or press **Esc** to close.
+- In the panel: **Tab / arrow keys** move focus, **Enter** activates, **F5** refreshes.
+- Right-click the tray icon for **Refresh** and **Exit**.
+- Hovering the tray icon shows only the app name, plus a line for any device that's low.
+
+## Build
+
+Requires an [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) clang whose sysroot includes the C++/WinRT headers. The toolchain bundled with [Windhawk](https://windhawk.net) works out of the box.
+
+```powershell
+.\build.ps1                       # finds Windhawk's clang++ or clang++ on PATH
+.\build.ps1 -Clang C:\llvm-mingw\bin\clang++.exe
+```
+
+Developer switches: `--debug` (log to `%LOCALAPPDATA%\BeforeEmpty\debug.log`), `--open` / `--close` / `--exit` / `--refresh` (sent to the running instance), `--shot <png>`, `--force-light`, `--force-alpha`, `--offline`.
+
+## Uninstall
+
+Right-click the tray icon → **Exit**, delete `BeforeEmpty.exe`, any startup shortcut you made, and `%LOCALAPPDATA%\BeforeEmpty`.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Icons from [Lucide](https://lucide.dev) (ISC), see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
