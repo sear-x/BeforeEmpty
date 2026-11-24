@@ -2,7 +2,7 @@
 
 ## Lucide icons
 
-BeforeEmpty embeds path data from these Lucide icons (some rect/circle primitives rewritten as equivalent paths): headphones, mouse, keyboard, gamepad-2, speaker, smartphone, watch, bluetooth, plug, refresh-cw, settings, zap (Lucide 1.2.100 via @iconify-json/lucide). The app's own battery mark is original.
+BeforeEmpty embeds path data from these Lucide icons (some rect/circle primitives rewritten as equivalent paths): headphones, mouse, keyboard, gamepad-2, speaker, smartphone, watch, bluetooth, plug, refresh-cw, settings, zap (Lucide 1.2.100 via @iconify-json/lucide). The app's own battery mark and earbuds icon are original. The footer buttons use the Windows system font Segoe Fluent Icons.
 
 Source: https://github.com/lucide-icons/lucide
 

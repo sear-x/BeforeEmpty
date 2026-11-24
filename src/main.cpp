@@ -14,6 +14,8 @@
 #include <setupapi.h>
 #include <hidsdi.h>
 #include <hidpi.h>
+#include <winioctl.h>
+#include <hidclass.h>
 #include <uiautomation.h>
 #include <d2d1.h>
 #include <dwrite.h>
@@ -111,19 +113,22 @@ static LARGE_INTEGER g_qpf, g_qpOpen; static bool g_firstPaintLogged = true;
 
 static int64_t NowEpoch() { return (int64_t)time(nullptr); }
 static bool SameDay(int64_t a, int64_t b) { __time64_t x = a, y = b; tm l{}, n{}; _localtime64_s(&l, &x); _localtime64_s(&n, &y); return l.tm_year == n.tm_year && l.tm_yday == n.tm_yday; }
-static std::wstring FmtTime(int64_t ts) {
+static std::wstring FmtTime(int64_t ts) {   // user locale: 12/24-hour clock and month names follow Windows settings
     if (ts <= 0) return L"";
-    __time64_t t = ts; tm l{}; _localtime64_s(&l, &t); wchar_t b[48];
-    if (SameDay(ts, NowEpoch())) swprintf(b, 48, L"%02d:%02d", l.tm_hour, l.tm_min);
-    else { static const wchar_t* mo[] = {L"Jan",L"Feb",L"Mar",L"Apr",L"May",L"Jun",L"Jul",L"Aug",L"Sep",L"Oct",L"Nov",L"Dec"}; swprintf(b, 48, L"%d %ls %02d:%02d", l.tm_mday, mo[l.tm_mon], l.tm_hour, l.tm_min); }
-    return b;
+    ULARGE_INTEGER u; u.QuadPart = (ULONGLONG)(ts + 11644473600LL) * 10000000ULL; FILETIME ft{u.LowPart, u.HighPart}, lft; SYSTEMTIME st;
+    FileTimeToLocalFileTime(&ft, &lft); FileTimeToSystemTime(&lft, &st);
+    wchar_t t[64] = L"", d[64] = L"";
+    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &st, nullptr, t, 64);
+    if (SameDay(ts, NowEpoch())) return t;
+    GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"d MMM", d, 64, nullptr);
+    return std::wstring(d) + L" " + t;
 }
 static std::string U8(const std::wstring& w) { if (w.empty()) return ""; int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), 0, 0, 0, 0); std::string s(n, 0); WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), n, 0, 0); return s; }
 static std::wstring W8(const std::string& s) { if (s.empty()) return L""; int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), 0, 0); std::wstring w(n, 0); MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n); return w; }
 static void Log(const wchar_t* fmt, ...) {
     if (!g_debug) return;
     wchar_t dir[MAX_PATH]; if (!GetEnvironmentVariableW(L"LOCALAPPDATA", dir, MAX_PATH)) return;
-    std::wstring p = std::wstring(dir) + L"\\BeforeEmpty\\debug.log";
+    std::wstring dd = std::wstring(dir) + L"\\BeforeEmpty"; CreateDirectoryW(dd.c_str(), nullptr); std::wstring p = dd + L"\\debug.log";
     FILE* f = _wfopen(p.c_str(), L"ab"); if (!f) return;
     wchar_t b[512]; va_list a; va_start(a, fmt); _vsnwprintf(b, 511, fmt, a); va_end(a); b[511] = 0;
     SYSTEMTIME st; GetLocalTime(&st); char h[32]; snprintf(h, sizeof h, "%02d:%02d:%02d.%03d ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
@@ -204,12 +209,17 @@ static const wchar_t* kLastConnKey = L"{2BD67D8B-8BEB-48D5-87E0-6CDA3428040A} 11
 static void PostResult() { if (g_msg) PostMessageW(g_msg, WM_RESULT, 0, 0); }
 
 // ================================================================ job runner (one running per kind; re-runs once if kicked meanwhile)
-struct Job { std::atomic<bool> busy{false}, again{false}; void (*fn)(); };
+struct Job { std::atomic<bool> busy{false}; bool again = false; std::mutex m; void (*fn)(); explicit Job(void (*f)()) : fn(f) {} };
 static void Kick(Job& j) {
-    if (j.busy.exchange(true)) { j.again = true; return; }
+    { std::lock_guard<std::mutex> lk(j.m); if (j.busy) { j.again = true; return; } j.busy = true; j.again = false; }
     std::thread([&j] {
-        do { j.again = false; try { j.fn(); } catch (...) {} } while (j.again.load() && g_open.load());
-        j.busy = false; PostResult();
+        for (;;) {
+            try { j.fn(); } catch (...) {}
+            std::lock_guard<std::mutex> lk(j.m);   // decide under the lock: a kick that lands now is never lost
+            if (j.again && g_open.load()) { j.again = false; continue; }
+            j.again = false; j.busy = false; break;
+        }
+        PostResult();
     }).detach();
 }
 
@@ -237,21 +247,23 @@ static Kind KindFromAppearance(int a) {
 static std::atomic<bool> g_enumRunning{false};   // GATT waits for the device list of this open
 static void EnumWork() {
     struct Done { ~Done() { g_enumRunning = false; } } done; g_enumRunning = true;
-    winrt::init_apartment();
+    winrt::init_apartment(); struct Un { ~Un() { winrt::uninit_apartment(); } } un_;
     auto props = [] { return winrt::single_threaded_vector<winrt::hstring>({L"System.Devices.Aep.IsConnected", L"System.Devices.Aep.ContainerId", L"System.Devices.Aep.DeviceAddress",
         L"System.Devices.Aep.Bluetooth.Cod.Major", L"System.Devices.Aep.Bluetooth.Cod.Minor", L"System.Devices.Aep.Bluetooth.Le.Appearance"}); };
     auto a = wde::DeviceInformation::FindAllAsync(wbt::BluetoothDevice::GetDeviceSelectorFromPairingState(true), props());
     auto b = wde::DeviceInformation::FindAllAsync(wbt::BluetoothLEDevice::GetDeviceSelectorFromPairingState(true), props());
     struct Grp { uint64_t addr = 0; std::wstring name; bool classicName = false, conn = false; Kind kind = K_OTHER; std::vector<winrt::guid> cids; int bat = -1; int64_t bts = 0, lastConn = 0; };
     std::vector<Grp> gs;
-    auto take = [&](auto& op, bool le) {
-        if (!WaitOp(op, 6000)) return;
+    auto take = [&](auto& op, bool le) -> bool {
+        if (!WaitOp(op, 6000)) return false;
         for (auto const& d : op.GetResults()) {
             std::wstring name = d.Name().c_str(); if (name.empty()) continue;
             uint64_t addr = 0; try { auto pv = Pv(d, L"System.Devices.Aep.DeviceAddress"); if (pv && pv.Type() == wf::PropertyType::String) addr = ParseMac(pv.GetString().c_str()); } catch (...) {}
             if (!addr) addr = ParseMac(std::wstring(d.Id().c_str()).substr(std::max<int>(0, (int)d.Id().size() - 17)));
             if (!addr) continue;
-            Grp* g = nullptr; for (auto& x : gs) if (x.addr == addr) g = &x;   // a dual-mode device's classic + LE identities share one address
+            winrt::guid cid0; bool hasCid = PropGuid(d, L"System.Devices.Aep.ContainerId", cid0);
+            Grp* g = nullptr; for (auto& x : gs) if (x.addr == addr) g = &x;   // a dual-mode device's classic + LE identities share one address...
+            if (!g && hasCid) for (auto& x : gs) for (auto& c : x.cids) if (c == cid0) g = &x;   // ...or one container
             if (!g) { gs.emplace_back(); g = &gs.back(); g->addr = addr; }
             if (!le || g->name.empty()) { if (!le || !g->classicName) g->name = name; if (!le) g->classicName = true; }
             g->conn = g->conn || PropBool(d, L"System.Devices.Aep.IsConnected");
@@ -259,8 +271,9 @@ static void EnumWork() {
             Kind k = le ? KindFromAppearance(PropInt(d, L"System.Devices.Aep.Bluetooth.Le.Appearance")) : KindFromCod(PropInt(d, L"System.Devices.Aep.Bluetooth.Cod.Major"), PropInt(d, L"System.Devices.Aep.Bluetooth.Cod.Minor"));
             if (k != K_OTHER && (g->kind == K_OTHER || k == K_EARBUDS)) g->kind = k;
         }
+        return true;
     };
-    take(a, false); take(b, true);
+    bool okA = take(a, false), okB = take(b, true);
     int64_t now = NowEpoch();
     std::wstring aqs; for (auto& g : gs) for (auto& c : g.cids) { if (!aqs.empty()) aqs += L" OR "; aqs += L"System.Devices.ContainerId:=\"" + GuidStr(c) + L"\""; }
     if (!aqs.empty()) {
@@ -283,9 +296,9 @@ static void EnumWork() {
             Dev& d = UpsertLocked(key); d.src = S_BT; d.name = g.name; d.connected = g.conn;
             Kind k = g.kind != K_OTHER ? g.kind : KindFromName(g.name); if (!d.parts) d.kind = k; else d.kind = K_EARBUDS;
             d.lastConn = std::max({d.lastConn, g.lastConn, g.conn ? now : 0});
-            if (g.bat >= 0) { Val& v = d.v[SLOT_BAT]; v.pct = g.bat; v.ts = g.conn ? now : (g.bts ? g.bts : now); v.src = g.conn ? 2 : 0; }
+            if (g.bat >= 0) { Val& v = d.v[SLOT_BAT]; v.ts = g.conn ? now : (g.bts ? g.bts : (v.pct == g.bat && v.ts ? v.ts : g.lastConn)); v.pct = g.bat; v.src = g.conn ? 2 : 0; }   // never invent "now" for a remembered value
         }
-        std::erase_if(g_m.devs, [&](const Dev& d) { return d.src == S_BT && std::find(paired.begin(), paired.end(), d.key) == paired.end(); });   // unpaired
+        if (okA && okB) std::erase_if(g_m.devs, [&](const Dev& d) { return d.src == S_BT && std::find(paired.begin(), paired.end(), d.key) == paired.end(); });   // unpaired (only when both queries succeeded)
         g_m.enumDone = true; SaveStateLocked();
     }
     Log(L"enum: %d paired Bluetooth devices", (int)gs.size());
@@ -294,9 +307,9 @@ static void EnumWork() {
 // ================================================================ Fast Pair battery advertisements (earbuds + case), passive, only while the flyout is open
 static std::atomic<int> g_adsSeen{0}, g_adsMine{0};
 static std::mutex g_wmx; static wadv::BluetoothLEAdvertisementWatcher g_watcher{nullptr}; static winrt::event_token g_wtok;
-static std::vector<uint64_t> g_watchAddrs;
 static void ParseFastPair(uint64_t addr, const std::vector<uint8_t>& d /*after UUID*/) {
     if (d.size() < 4) return;                       // 3 bytes = discoverable model id, no battery
+    if (d[0] == 0x40 || d[0] == 0x41) return;       // Find My Device frames, not battery data
     size_t i = 1; int64_t now = NowEpoch(); bool changed = false;
     while (i < d.size()) {
         int len = d[i] >> 4, type = d[i] & 0xF; i++;
@@ -306,8 +319,8 @@ static void ParseFastPair(uint64_t addr, const std::vector<uint8_t>& d /*after U
             Dev* dv = FindDevLocked(BtKey(addr)); if (!dv) return;
             auto apply = [&](Val& v, uint8_t raw, bool allowValue) {
                 if (raw == 0x7F) return; int p = raw & 0x7F; bool c = (raw & 0x80) != 0; if (p > 100) return;
-                if (allowValue) { if (v.pct != p || v.chg != c || v.src == 0) changed = true; v.pct = p; v.ts = now; v.src = 1; }
-                v.chg = c; v.chgTs = now;
+                if (allowValue) { if (v.pct != p || v.src == 0) changed = true; v.pct = p; v.ts = now; v.src = 1; }
+                if (v.chg != c) changed = true; v.chg = c; v.chgTs = now;
             };
             apply(dv->v[SLOT_L], d[i], dv->v[SLOT_L].src < 2); apply(dv->v[SLOT_R], d[i + 1], dv->v[SLOT_R].src < 2); apply(dv->v[SLOT_C], d[i + 2], true);
             if (!dv->parts) { dv->parts = true; dv->kind = K_EARBUDS; changed = true; }
@@ -324,7 +337,6 @@ static void StopWatcher() {
 static void StartWatcher(const std::vector<uint64_t>& addrs) {
     std::lock_guard<std::mutex> lk(g_wmx);
     if (!g_open.load() || g_watcher || addrs.empty()) return;
-    g_watchAddrs = addrs;
     wadv::BluetoothLEAdvertisementWatcher w;
     w.ScanningMode(wadv::BluetoothLEScanningMode::Passive);
     try {
@@ -332,21 +344,23 @@ static void StartWatcher(const std::vector<uint64_t>& addrs) {
         ws::DataWriter dw; dw.WriteBytes(std::array<uint8_t, 2>{0x2C, 0xFE}); bp.Data(dw.DetachBuffer());
         wadv::BluetoothLEAdvertisementFilter f; f.BytePatterns().Append(bp); w.AdvertisementFilter(f);
     } catch (...) {}
-    g_wtok = w.Received([](wadv::BluetoothLEAdvertisementWatcher const&, wadv::BluetoothLEAdvertisementReceivedEventArgs const& e) {
+    g_wtok = w.Received([addrs](wadv::BluetoothLEAdvertisementWatcher const&, wadv::BluetoothLEAdvertisementReceivedEventArgs const& e) {
         g_adsSeen++; uint64_t a = e.BluetoothAddress();
-        if (std::find(g_watchAddrs.begin(), g_watchAddrs.end(), a) == g_watchAddrs.end()) return;   // only paired devices
+        if (std::find(addrs.begin(), addrs.end(), a) == addrs.end()) return;   // only paired devices
         g_adsMine++;
         for (auto const& ds : e.Advertisement().DataSections()) {
             if (ds.DataType() != 0x16) continue;
             auto b = Bytes(ds.Data()); if (b.size() >= 2 && b[0] == 0x2C && b[1] == 0xFE) ParseFastPair(a, std::vector<uint8_t>(b.begin() + 2, b.end()));
         }
     });
-    g_adsSeen = 0; g_adsMine = 0; w.Start(); g_watcher = w; Log(L"watcher started for %d paired LE devices", (int)addrs.size());
+    g_adsSeen = 0; g_adsMine = 0;
+    try { w.Start(); g_watcher = w; } catch (...) { Log(L"watcher could not start (Bluetooth off?)"); return; }
+    Log(L"watcher started for %d paired LE devices", (int)addrs.size());
 }
 
 // ================================================================ Bluetooth LE battery via GATT (reads only): any recent paired LE device; earbuds expose L/R as two Battery Services
 static void GattWork() {
-    winrt::init_apartment();
+    winrt::init_apartment(); struct Un { ~Un() { winrt::uninit_apartment(); } } un_;
     using clk = std::chrono::steady_clock;
     { std::lock_guard<std::mutex> lk(g_mx); g_m.gattBusy = true; }
     PostResult();
@@ -359,7 +373,7 @@ static void GattWork() {
         auto props = winrt::single_threaded_vector<winrt::hstring>({L"System.Devices.Aep.IsConnected", L"System.Devices.Aep.DeviceAddress"});
         auto fa = wde::DeviceInformation::FindAllAsync(wbt::BluetoothLEDevice::GetDeviceSelectorFromPairingState(true), props);
         if (!WaitOp(fa, 3000)) throw 0;
-        struct T { std::wstring id; uint64_t addr; };
+        struct T { std::wstring id; uint64_t addr; bool conn; };
         std::vector<T> targets; std::vector<uint64_t> addrs; int64_t now = NowEpoch();
         for (auto const& di : fa.GetResults()) {
             uint64_t addr = 0; try { auto pv = Pv(di, L"System.Devices.Aep.DeviceAddress"); if (pv && pv.Type() == wf::PropertyType::String) addr = ParseMac(pv.GetString().c_str()); } catch (...) {}
@@ -369,8 +383,9 @@ static void GattWork() {
                 std::lock_guard<std::mutex> lk(g_mx); Dev* d = FindDevLocked(BtKey(addr));
                 if (d) want = (conn || (d->lastConn && now - d->lastConn <= kWeek)) && d->kind != K_MOUSE && d->kind != K_KEYBOARD && d->kind != K_GAMEPAD;
             }
-            if (want) targets.push_back({di.Id().c_str(), addr});
+            if (want) targets.push_back({di.Id().c_str(), addr, conn});
         }
+        std::stable_sort(targets.begin(), targets.end(), [](const T& x, const T& y) { return x.conn > y.conn; });   // connected devices can't be starved by unreachable ones
         StartWatcher(addrs);
         auto deadline = clk::now() + std::chrono::milliseconds(9000);
         for (auto& tg : targets) {
@@ -413,9 +428,9 @@ static void GattWork() {
             std::lock_guard<std::mutex> lk(g_mx); Dev* d = FindDevLocked(BtKey(tg.addr)); if (!d) continue; int64_t t = NowEpoch();
             if (gotL >= 0 || gotR >= 0) {
                 d->parts = true; d->kind = K_EARBUDS; d->state = RX_OK;
-                if (gotL >= 0) { d->v[SLOT_L].pct = gotL; d->v[SLOT_L].ts = t; d->v[SLOT_L].src = 2; }
-                if (gotR >= 0) { d->v[SLOT_R].pct = gotR; d->v[SLOT_R].ts = t; d->v[SLOT_R].src = 2; }
-            } else if (single >= 0) { d->state = RX_OK; d->v[SLOT_BAT].pct = single; d->v[SLOT_BAT].ts = t; d->v[SLOT_BAT].src = 2; }
+                if (gotL >= 0) { d->v[SLOT_L].pct = gotL; d->v[SLOT_L].ts = t; d->v[SLOT_L].src = 2; if (t - d->v[SLOT_L].chgTs > 120) d->v[SLOT_L].chg = false; }
+                if (gotR >= 0) { d->v[SLOT_R].pct = gotR; d->v[SLOT_R].ts = t; d->v[SLOT_R].src = 2; if (t - d->v[SLOT_R].chgTs > 120) d->v[SLOT_R].chg = false; }
+            } else if (single >= 0) { d->state = RX_OK; d->v[SLOT_BAT].pct = single; d->v[SLOT_BAT].ts = t; d->v[SLOT_BAT].src = 2; d->v[SLOT_BAT].chg = false; }
             SaveStateLocked();
         }
     } catch (winrt::hresult_error const& e) { Log(L"gatt exception %08x", (unsigned)e.code().value); } catch (...) {}
@@ -476,20 +491,20 @@ static const uint8_t kMouseFrame[9] = {0x00, 0x82, 0, 0, 0, 0, 0, 0, 0};
 static void MouseWork() {
     auto paths = HidPaths(L"vid_373b&pid_10f0");
     if (paths.empty()) { std::lock_guard<std::mutex> lk(g_mx); if (Dev* d = FindDevLocked(kAtkMouse)) d->state = RX_NORX; return; }
-    EnsureRx(kAtkMouse, L"ATK mouse", K_MOUSE, S_ATK, L"move it to update"); PostResult();
+    EnsureRx(kAtkMouse, L"ATK mouse", K_MOUSE, S_ATK, L"move it"); PostResult();
     if (g_offline) { Sleep(300); { std::lock_guard<std::mutex> lk(g_mx); if (g_fixture) if (Dev* d = FindDevLocked(kAtkMouse)) { d->v[SLOT_BAT].pct = 11; d->v[SLOT_BAT].chg = false; } } StoreRx(kAtkMouse, RX_ASLEEP, 0, false); return; }
     HIDP_CAPS c{}; HANDLE h = OpenCollection(paths, 0xFF10, 0x0001, c);
     if (h == INVALID_HANDLE_VALUE) { StoreRx(kAtkMouse, RX_FAIL, 0, false); return; }
     if (c.FeatureReportByteLength != sizeof kMouseFrame || c.InputReportByteLength < 11) { CloseHandle(h); Log(L"atk mouse: unexpected caps, nothing sent"); StoreRx(kAtkMouse, RX_FAIL, 0, false); return; }
     HidD_FlushQueue(h);
-    std::vector<uint8_t> r; bool got = false;
-    for (int a = 0; a < 4 && !got && g_open.load(); a++) {
+    std::vector<uint8_t> r; bool got = false, sendFailed = false;
+    for (int a = 0; a < 4 && !got && g_open.load(); a++) {   // the same read frame, re-sent at most 3 times if unanswered
         uint8_t f[sizeof kMouseFrame]; memcpy(f, kMouseFrame, sizeof f);
-        if (!HidD_SetFeature(h, f, sizeof f)) break;
+        if (!HidD_SetFeature(h, f, sizeof f)) { sendFailed = true; break; }
         got = ReadMatch(h, c.InputReportByteLength, [](const uint8_t* b, DWORD n) { return n > 10 && b[1] == 0x82; }, 500, r);
     }
     CloseHandle(h);
-    if (!got) { Log(L"atk mouse: no reply (asleep)"); StoreRx(kAtkMouse, RX_ASLEEP, 0, false); return; }
+    if (!got) { Log(L"atk mouse: %ls", sendFailed ? L"send failed" : L"no reply (asleep)"); StoreRx(kAtkMouse, sendFailed ? RX_FAIL : RX_ASLEEP, 0, false); return; }
     int pct = r[9] & 0x7F, link = r[10];
     // r[9] bit 7 was documented as "charging" but stayed set while the battery drained (verified 2026-11-25): not trusted, never shown.
     Log(L"atk mouse: raw=%02x pct=%d link=%d", r[9], pct, link);
@@ -500,7 +515,7 @@ static uint16_t g_kbCounter = 0;
 static void KbWork() {
     auto paths = HidPaths(L"vid_320f&pid_5088");
     if (paths.empty()) { std::lock_guard<std::mutex> lk(g_mx); if (Dev* d = FindDevLocked(kAtkKb)) d->state = RX_NORX; return; }
-    EnsureRx(kAtkKb, L"ATK V75X", K_KEYBOARD, S_ATK, L"press a key to update"); PostResult();
+    EnsureRx(kAtkKb, L"ATK V75X", K_KEYBOARD, S_ATK, L"press a key"); PostResult();
     if (g_offline) { Sleep(300); if (g_fixture) StoreRx(kAtkKb, RX_OK, 15, false); else StoreRx(kAtkKb, RX_ASLEEP, 0, false); return; }
     HIDP_CAPS c{}; HANDLE h = OpenCollection(paths, 0xFF1C, 0x0092, c);
     if (h == INVALID_HANDLE_VALUE) { StoreRx(kAtkKb, RX_FAIL, 0, false); return; }
@@ -519,11 +534,21 @@ static void KbWork() {
     CloseHandle(h);
     if (!wrote) { StoreRx(kAtkKb, RX_FAIL, 0, false); return; }
     if (!got || r[3] == 0xFF) { Log(L"atk kb: asleep/not linked"); StoreRx(kAtkKb, RX_ASLEEP, 0, false); return; }
-    int pct = std::min<int>(100, r[8]); bool chg = r[9] == 2; Log(L"atk kb: pct=%d chg=%d", pct, (int)chg);
-    StoreRx(kAtkKb, RX_OK, pct, chg);
+    int pct = r[8]; bool chg = r[9] == 2; Log(L"atk kb: pct=%d chg=%d", pct, (int)chg);
+    if (pct > 100) StoreRx(kAtkKb, RX_FAIL, 0, false); else StoreRx(kAtkKb, RX_OK, pct, chg);
 }
 
 // ================================================================ any USB / 2.4 GHz device that publishes the standard HID Battery Strength value (Generic Device Controls 0x06 / 0x20)
+static bool HidGetReport(HANDLE h, bool feature, char* buf, DWORD len) {
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr); OVERLAPPED ov{}; ov.hEvent = ev; DWORD n = 0; bool ok = false;
+    DWORD code = feature ? IOCTL_HID_GET_FEATURE : IOCTL_HID_GET_INPUT_REPORT;
+    if (DeviceIoControl(h, code, buf, len, buf, len, &n, &ov)) ok = true;
+    else if (GetLastError() == ERROR_IO_PENDING) {
+        if (WaitForSingleObject(ev, 500) == WAIT_OBJECT_0) ok = GetOverlappedResult(h, &ov, &n, FALSE) != FALSE;
+        else { CancelIoEx(h, &ov); GetOverlappedResult(h, &ov, &n, TRUE); }
+    }
+    CloseHandle(ev); return ok;
+}
 static bool IsVendorProfiled(USHORT vid, USHORT pid) { return (vid == 0x373B && pid == 0x10F0) || (vid == 0x320F && pid == 0x5088); }   // these only ever get their verified frames
 static void HidBatteryWork() {
     if (g_offline) return;
@@ -550,9 +575,12 @@ static void HidBatteryWork() {
                     if (!batt) continue;
                     USHORT len = type == HidP_Feature ? c.FeatureReportByteLength : c.InputReportByteLength; if (!len) continue;
                     std::vector<char> buf(len, 0); buf[0] = (char)v.ReportID;
-                    auto get = [&](HANDLE hh) { return type == HidP_Feature ? HidD_GetFeature(hh, buf.data(), len) : HidD_GetInputReport(hh, buf.data(), len); };   // standard GET_REPORT (read-only)
-                    bool ok = get(q);
-                    if (!ok) { HANDLE rw = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr); if (rw != INVALID_HANDLE_VALUE) { ok = get(rw); CloseHandle(rw); } }
+                    bool ok = false;   // standard GET_REPORT (read-only), overlapped with a timeout
+                    for (DWORD acc : {(DWORD)GENERIC_READ, (DWORD)(GENERIC_READ | GENERIC_WRITE)}) {
+                        HANDLE rd = CreateFileW(p.c_str(), acc, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+                        if (rd == INVALID_HANDLE_VALUE) continue;
+                        ok = HidGetReport(rd, type == HidP_Feature, buf.data(), len); CloseHandle(rd); if (ok) break;
+                    }
                     Found& fd = found[key]; fd.key = key;
                     if (fd.name.empty()) { wchar_t nm[128] = {0}; if (HidD_GetProductString(q, nm, sizeof nm)) fd.name = nm; }
                     ULONG raw = 0;
@@ -572,14 +600,14 @@ static void HidBatteryWork() {
     for (auto& [key, fd] : found) {
         Dev& d = UpsertLocked(key); d.src = S_HID; d.name = fd.name.empty() ? L"USB device" : fd.name;
         auto k = kindOf.find(key); d.kind = k != kindOf.end() ? k->second : KindFromName(d.name); if (d.kind == K_OTHER) d.kind = KindFromName(d.name);
-        d.wake = L"wake it to update";
+        d.wake = L"use it";
         if (fd.pct >= 0) { d.state = RX_OK; Val& v = d.v[SLOT_BAT]; v.pct = fd.pct; v.ts = now; v.src = 2; v.chg = false; d.lastConn = now; }
-        else d.state = RX_ASLEEP;
+        else d.state = fd.readFailed ? RX_FAIL : RX_ASLEEP;
     }
     SaveStateLocked();
 }
 
-static Job g_enumJob{{false}, {false}, EnumWork}, g_gattJob{{false}, {false}, GattWork}, g_mouseJob{{false}, {false}, MouseWork}, g_kbJob{{false}, {false}, KbWork}, g_hidJob{{false}, {false}, HidBatteryWork};
+static Job g_enumJob(EnumWork), g_gattJob(GattWork), g_mouseJob(MouseWork), g_kbJob(KbWork), g_hidJob(HidBatteryWork);
 static bool AnyBusy() { return g_enumJob.busy || g_gattJob.busy || g_mouseJob.busy || g_kbJob.busy || g_hidJob.busy; }
 static ULONGLONG g_lastKick = 0;
 // One read per open; a user Refresh re-reads only when nothing is running and the last read is >= 3 s old (never a burst of device requests).
@@ -617,19 +645,22 @@ static std::vector<Row> BuildRows(const Snap& s, bool forFlyout) {
             if (!(d.connected || recent(std::max({d.lastConn, lrTs, C.ts})))) continue;
             bool lrFresh = Fresh(L) || Fresh(R);
             if (forFlyout && s.gattBusy && !lrFresh) r.line1 = L"Reading…";
-            else if (lrFresh) r.line1 = Fresh(C) ? (d.connected ? L"Connected" : L"Read from the open case") : L"Connected" + dot + L"open the lid for the case";
-            else if (lrTs > 0) r.line1 = L"Last read " + FmtTime(lrTs) + dot + L"open the case lid to update";
-            else r.line1 = L"Open the case lid to update";
+            else if (lrFresh) r.line1 = std::wstring(d.connected ? L"Connected" : L"Case open") + (Fresh(C) ? L"" : dot + L"open the case lid to refresh");
+            else if (lrTs > 0) r.line1 = L"Last read " + FmtTime(lrTs) + dot + L"open the case lid to refresh";
+            else r.line1 = L"Open the case lid to refresh";
+            {   // low earbud: text cue in the caption (the narrow columns have no room for it)
+                std::wstring lows; if (Low(L)) lows = L"Left"; if (Low(R)) lows += lows.empty() ? L"Right" : L" and right";
+                if (!lows.empty()) r.line1 = lows + L" low" + dot + r.line1;
+            }
             r.meters = {{L"Left", L}, {L"Right", R}, {L"Case", C}};
             r.spoken = r.name + L". Left " + Spoken(L) + L", right " + Spoken(R) + L", case " + Spoken(C) + L". " + r.line1;
-            for (auto& m : r.meters) if (Low(m.v) && m.label != L"Case") { r.low = true; r.lowTip = r.name + L": " + Lower(m.label) + L" " + Pct(m.v); break; }
-            if (r.low) r.lowTip += L" (" + FmtTime(lrTs) + L")";
+            for (auto& m : r.meters) if (Low(m.v) && m.label != L"Case") { r.low = true; r.lowTip = r.name + L" " + Lower(m.label) + L" " + Pct(m.v) + dot + L"read " + FmtTime(lrTs); break; }
             rows.push_back(r); continue;
         }
         const Val& v = d.v[SLOT_BAT];
         if (d.src == S_BT) {
             if (v.pct < 0 || !(d.connected || recent(d.lastConn))) continue;   // no empty rows, nothing older than a week
-            r.line1 = d.connected ? (Charging(v) ? L"Connected" + dot + L"charging" : L"Connected") : L"Last read " + FmtTime(v.ts) + dot + L"not connected";
+            r.line1 = d.connected ? (Charging(v) ? L"Connected" + dot + L"charging" : L"Connected") : (v.ts ? L"Last read " + FmtTime(v.ts) + dot + L"not connected" : L"Not connected");
         } else {
             bool present = d.state != RX_NORX;
             if (!(present && (forFlyout ? (v.pct >= 0 || d.state != RX_IDLE) : v.pct >= 0)) && !recent(v.ts)) continue;
@@ -639,14 +670,14 @@ static std::vector<Row> BuildRows(const Snap& s, bool forFlyout) {
             switch (d.state) {
             case RX_OK: r.line1 = via + (Charging(v) ? dot + L"charging" : L""); break;
             case RX_ASLEEP: r.line1 = (Last.empty() ? L"Asleep" : Last) + dot + d.wake; break;
-            case RX_NORX: r.line1 = L"Receiver unplugged" + (last.empty() ? L"" : dot + last); break;
+            case RX_NORX: r.line1 = Last.empty() ? L"Receiver unplugged" : Last + dot + L"receiver unplugged"; break;
             case RX_FAIL: r.line1 = L"Couldn’t read" + (last.empty() ? L"" : dot + last); break;
             default: r.line1 = forFlyout ? L"Reading…" : Last; break;
             }
         }
         r.meters = {{L"", v}};
         r.spoken = r.name + L". Battery " + Spoken(v) + L". " + r.line1;
-        if (Low(v)) { r.low = true; r.lowTip = r.name + L": " + Pct(v) + L" (" + FmtTime(v.ts) + L")"; }
+        if (Low(v)) { r.low = true; r.lowTip = r.name + L" " + Pct(v) + dot + L"read " + FmtTime(v.ts); }
         rows.push_back(r);
     }
     for (auto& r : rows) for (size_t p; (p = r.spoken.find(dot)) != std::wstring::npos;) r.spoken.replace(p, dot.size(), L", ");   // Narrator would read "·" aloud
@@ -692,7 +723,7 @@ static Theme LoadTheme() {
         t.footer = t.alpha ? G::Color(204, 236, 236, 236) : G::Color(255, 238, 238, 238);
         t.border = G::Color(255, 212, 212, 212); t.divider = G::Color(255, 224, 224, 224);
         t.text = G::Color(255, 27, 27, 27); t.text2 = G::Color(255, 80, 80, 80); t.text3 = G::Color(255, 107, 107, 107);
-        t.track = G::Color(255, 170, 170, 170); t.stale = G::Color(255, 120, 120, 120); t.crit = G::Color(255, 196, 43, 28);
+        t.track = G::Color(255, 138, 138, 138); t.stale = G::Color(255, 120, 120, 120); t.crit = G::Color(255, 196, 43, 28);
         t.accent = G::Color(255, 0, 95, 184); t.focusOuter = G::Color(255, 0, 0, 0); t.focusInner = G::Color(255, 255, 255, 255);
         t.btnHover = G::Color(10, 0, 0, 0); t.btnPress = G::Color(6, 0, 0, 0); t.btnGlyph = t.text;
     }
@@ -757,7 +788,7 @@ static void InitFormats() {
 }
 // ================================================================ icons: Lucide (ISC licence, see THIRD-PARTY-NOTICES) path data, drawn as Direct2D geometry
 // 24-unit grid, 2-unit strokes, round caps/joins. rect/circle primitives are written as equivalent paths.
-enum IconId { IC_HEADPHONES, IC_MOUSE, IC_KEYBOARD, IC_GAMEPAD, IC_SPEAKER, IC_PHONE, IC_WATCH, IC_BLUETOOTH, IC_PLUG, IC_REFRESH, IC_SETTINGS, IC_ZAP, IC_BATTERY, IC_TRAY16, IC_N };
+enum IconId { IC_HEADPHONES, IC_MOUSE, IC_KEYBOARD, IC_GAMEPAD, IC_SPEAKER, IC_PHONE, IC_WATCH, IC_BLUETOOTH, IC_PLUG, IC_REFRESH, IC_SETTINGS, IC_ZAP, IC_BATTERY, IC_TRAY16, IC_EARBUDS, IC_N };
 static const char* kIconPaths[IC_N] = {
     "M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3",                       // headphones
     "M12 2a7 7 0 0 1 7 7v6a7 7 0 0 1-14 0V9a7 7 0 0 1 7-7zM12 6v4",                                                                                  // mouse
@@ -773,8 +804,9 @@ static const char* kIconPaths[IC_N] = {
     "M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z", // zap
     "M9 5h6a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM10 2h4M10 18h4",                                                       // BeforeEmpty mark: portrait battery, one bar left (24 grid)
     "M6 3.5h4a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 13V5A1.5 1.5 0 0 1 6 3.5zM6.5 1.5h3M6.5 11.5h3v1h-3z",              // same mark hand-fitted to a 16 px grid (1 px strokes on pixel centres)
+    "M7 4a4 4 0 0 0-1 7.87V19a1.5 1.5 0 0 0 3 0v-7.54A4 4 0 0 0 7 4zM17 4a4 4 0 0 1 1 7.87V19a1.5 1.5 0 0 1-3 0v-7.54A4 4 0 0 1 17 4z",                   // earbuds pair (original, Lucide style)
 };
-static const float kIconGrid[IC_N] = {24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 16};
+static const float kIconGrid[IC_N] = {24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 16, 24};
 static ID2D1PathGeometry* g_iconGeo[IC_N] = {}; static ID2D1StrokeStyle* g_iconStroke = nullptr;
 // Minimal SVG path-data parser (M L H V C S Q T A Z, absolute + relative) into a hollow Direct2D path geometry.
 static ID2D1PathGeometry* ParseSvgPath(const char* d) {
@@ -828,7 +860,7 @@ static void DrawIcon(ID2D1RenderTarget* rt, int id, float x, float y, float size
 }
 static int IconFor(Kind k, int src) {
     switch (k) {
-    case K_EARBUDS: case K_HEADPHONES: return IC_HEADPHONES; case K_MOUSE: return IC_MOUSE; case K_KEYBOARD: return IC_KEYBOARD;
+    case K_EARBUDS: return IC_EARBUDS; case K_HEADPHONES: return IC_HEADPHONES; case K_MOUSE: return IC_MOUSE; case K_KEYBOARD: return IC_KEYBOARD;
     case K_GAMEPAD: return IC_GAMEPAD; case K_SPEAKER: return IC_SPEAKER; case K_PHONE: return IC_PHONE; case K_WATCH: return IC_WATCH;
     default: return src == S_BT ? IC_BLUETOOTH : IC_PLUG;
     }
@@ -871,15 +903,17 @@ static void Render(ID2D1RenderTarget* rt, float s, float W, float H, const Snap&
         rt->FillRectangle(D2D1::RectF(px(x), ty, px(x + w), ty + one), B(t.track));
         if (v.pct < 0) return;
         G::Color c = !Fresh(v) ? t.stale : Low(v) ? t.crit : t.accent;
-        float fw = std::max(3.f, w * v.pct / 100.f), top = ty + one / 2 - 1.5f;
-        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px(x), top, px(x) + fw, top + 3), 1.5f, 1.5f), B(c));
+        float ih = Fresh(v) ? 3.f : 2.f;   // remembered values: thinner bar as well as neutral colour
+        float fw = std::max(ih, w * v.pct / 100.f), top = ty + one / 2 - ih / 2;
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(px(x), top, px(x) + fw, top + ih), ih / 2, ih / 2), B(c));
     };
-    auto DrawValue = [&](const Val& v, float right, float y, float h, bool showLow) {   // "76%" right-aligned; bolt and "Low" lead it
-        std::wstring pt = Pct(v); G::Color c = v.pct < 0 ? t.text3 : Fresh(v) ? t.text : t.text2;
+    auto DrawValue = [&](const Val& v, float right, float y, float h, bool showLow) -> float {   // "76%" right-aligned; bolt and "Low" lead it
+        std::wstring pt = Pct(v); G::Color c = v.pct < 0 || !Fresh(v) ? t.text3 : t.text;
         T(pt, TF_STRONG, c, right - 60, y, 60, h, DWRITE_TEXT_ALIGNMENT_TRAILING);
         float lead = right - Meas(pt, TF_STRONG);
         if (Charging(v)) { DrawIcon(rt, IC_ZAP, px(lead - 16), px(y + h / 2 - 6), 12, B(c), std::max(1.f, std::round(1.25f * s)) / s); lead -= 18; }
-        if (Low(v) && showLow) { if (Fresh(v)) T(L"Low", TF_CAP, t.crit, lead - 38, y + 1, 34, h, DWRITE_TEXT_ALIGNMENT_TRAILING); else T(L"Low", TF_STRONG, t.text, lead - 42, y, 38, h, DWRITE_TEXT_ALIGNMENT_TRAILING); }
+        if (Low(v) && showLow) { T(L"Low", TF_CAP, Fresh(v) ? t.crit : t.text2, lead - 38, y + 1, 34, h, DWRITE_TEXT_ALIGNMENT_TRAILING); lead -= 38; }
+        return lead;   // left edge of the value cluster
     };
 
     if (rows.empty()) {
@@ -898,17 +932,17 @@ static void Render(ID2D1RenderTarget* rt, float s, float W, float H, const Snap&
             float gap = 16, cw = (kW - textX - kPad - 2 * gap) / 3, my = y + 54;
             for (int k = 0; k < 3; k++) {
                 const Meter& m = r.meters[k]; float cx = textX + k * (cw + gap);
-                T(m.label + (Low(m.v) ? L" · Low" : L""), TF_CAP, t.text2, cx, my, cw - 34, 18);
-                DrawValue(m.v, cx + cw, my - 1, 20, false);
+                float vl = DrawValue(m.v, cx + cw, my - 1, 20, false);
+                T(m.label, TF_CAP, t.text2, cx, my, std::max(10.f, vl - cx - 4), 18);   // label never runs under the value
                 DrawMeter(cx, my + 25, cw, m.v);
             }
             if (!r.line2.empty()) T(r.line2, TF_CAP, t.text3, textX, y + 86, kW - textX - kPad, 16);
         } else {
             DrawIcon(rt, ic, px(kPad), px(y + 18), 24, B(t.text), stroke24);
             float rightX = kW - kPad, textW = kW - textX - kPad - kMeterW - 12;
-            T(r.name, TF_BODY, t.text, textX, y + 10, textW, 22);
+            float vl = DrawValue(r.meters[0].v, rightX, y + 10, 22, true);
+            T(r.name, TF_BODY, t.text, textX, y + 10, std::min(textW, vl - 8 - textX), 22);
             T(r.line1, TF_CAP, t.text2, textX, y + 32, textW, 16);
-            DrawValue(r.meters[0].v, rightX, y + 10, 22, true);
             DrawMeter(rightX - kMeterW, y + 41, kMeterW, r.meters[0].v);
         }
         if (g_ui.focusVisible && g_ui.focus == (int)i) {
@@ -924,8 +958,11 @@ static void Render(ID2D1RenderTarget* rt, float s, float W, float H, const Snap&
         bool hot = g_ui.hot == idx, pressed = g_ui.pressed == idx;
         if (hot || pressed) rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(b.X, b.Y, b.X + b.Width, b.Y + b.Height), 4, 4), B(pressed ? t.btnPress : t.btnHover));
         G::Color gc = t.hc && (hot || pressed) ? Sys(COLOR_HIGHLIGHTTEXT) : (pressed ? t.text2 : t.btnGlyph);
-        DrawIcon(rt, k == 0 ? IC_REFRESH : IC_SETTINGS, px(b.X + (b.Width - 20) / 2), px(b.Y + (b.Height - 20) / 2), 20, B(gc), std::max(1.f, std::round(1.5f * s)) / s); (void)bg;
-        if (g_ui.focusVisible && g_ui.focus == idx) rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(b.X - 1, b.Y - 1, b.X + b.Width + 1, b.Y + b.Height + 1), 5, 5), B(t.focusOuter), 2);
+        Icon(k == 0 ? GL_REFRESH : GL_BLUETOOTH, TF_ICON16, 16, gc, b.X + b.Width / 2, b.Y + b.Height / 2); (void)bg;
+        if (g_ui.focusVisible && g_ui.focus == idx) {
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(b.X - 1, b.Y - 1, b.X + b.Width + 1, b.Y + b.Height + 1), 5, 5), B(t.focusOuter), 2);
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(b.X + one / 2, b.Y + one / 2, b.X + b.Width - one / 2, b.Y + b.Height - one / 2), 4, 4), B(t.focusInner), one);
+        }
     }
     br->Release();
 }
@@ -958,20 +995,27 @@ static RECT Target(int hpx, int wpx) {
 }
 static void UpdateTooltipRects();
 static Snap SnapCopy() { std::lock_guard<std::mutex> lk(g_mx); Snap s = g_m; s.pending = s.pending && AnyBusy(); return s; }
-static void ApplySize() {
-    Snap sn = SnapCopy(); auto rows = BuildRows(sn, true); LayoutOut L = Layout(rows);
-    int hpx = (int)(L.h * g_scale + 0.5f), wpx = (int)(kW * g_scale + 0.5f);
-    RECT r = Target(hpx, wpx);
-    int off = 0; if (g_anim) { double t = std::min(1.0, (GetTickCount64() - g_animT0) / kAnimMs); off = (int)(std::pow(1 - t, 3) * 16 * g_scale); }
+static RECT g_target{}; static LARGE_INTEGER g_animQ0;
+static double AnimT() { LARGE_INTEGER q; QueryPerformanceCounter(&q); return std::min(1.0, (q.QuadPart - g_animQ0.QuadPart) * 1000.0 / g_qpf.QuadPart / kAnimMs); }
+static void ApplySize(bool relayout = true) {
+    if (relayout || !g_target.right) {   // the animation only moves the window; layout is computed when data changes
+        Snap sn = SnapCopy(); auto rows = BuildRows(sn, true); LayoutOut L = Layout(rows);
+        g_target = Target((int)(L.h * g_scale + 0.5f), (int)(kW * g_scale + 0.5f));
+    }
+    RECT r = g_target; int wpx = r.right - r.left, hpx = r.bottom - r.top;
+    int off = 0; if (g_anim) off = (int)(std::pow(1 - AnimT(), 3) * 16 * g_scale);
     int dx = g_edge == 0 ? -off : g_edge == 2 ? off : 0, dy = g_edge == 1 ? -off : g_edge == 3 ? off : 0;
     SetWindowPos(g_fly, HWND_TOPMOST, r.left + dx, r.top + dy, wpx, hpx, SWP_NOACTIVATE);
+}
+static void SyncRows(Snap& sn, std::vector<Row>& rows, LayoutOut& L) {   // the rows UIA, hit-testing and paint all see
+    sn = SnapCopy(); rows = BuildRows(sn, true); L = Layout(rows);
+    { std::lock_guard<std::mutex> lk(g_rmx); g_rows = rows; g_layout = L; }
+    UpdateTooltipRects();
 }
 static void FlyPaint(HWND h) {
     PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
     RECT rc; GetClientRect(h, &rc); int W = rc.right, H = rc.bottom;
-    Snap sn = SnapCopy(); auto rows = BuildRows(sn, true); LayoutOut L = Layout(rows);
-    { std::lock_guard<std::mutex> lk(g_rmx); g_rows = rows; g_layout = L; }
-    UpdateTooltipRects();
+    Snap sn; std::vector<Row> rows; LayoutOut L; SyncRows(sn, rows, L);
     int n = (int)rows.size() + 2; if (g_ui.focus >= n) g_ui.focus = n - 1;
     if (W > 0 && H > 0 && InitD2D()) {
         InitFormats(); InitIcons();
@@ -1039,14 +1083,19 @@ public:
     HRESULT STDMETHODCALLTYPE GetFocus(IRawElementProviderFragment** r) override;
 };
 static RootProv* g_root = nullptr;
+// Element ids: rows are 0..n-1 (by position), the footer buttons are -1 (Refresh) and -2 (Bluetooth settings) so they keep
+// their identity when the number of rows changes. Index form (used by focus/hit-testing): rows, then n, n+1.
+static int RowCount() { std::lock_guard<std::mutex> lk(g_rmx); return (int)g_rows.size(); }
+static int KeyFromIndex(int i) { int n = RowCount(); return i < n ? i : -(i - n + 1); }
+static int IndexFromKey(int k) { int n = RowCount(); if (k >= 0) return k < n ? k : -1; return k >= -2 ? n + (-k - 1) : -1; }
 class Elem : public IRawElementProviderSimple, public IRawElementProviderFragment, public IInvokeProvider {
     LONG ref_ = 1;
 public:
-    int idx;
-    explicit Elem(int i) : idx(i) {}
+    int key;
+    explicit Elem(int index) : key(KeyFromIndex(index)) {}
     ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
     ULONG STDMETHODCALLTYPE Release() override { LONG r = InterlockedDecrement(&ref_); if (!r) delete this; return r; }
-    bool IsButton() { std::lock_guard<std::mutex> lk(g_rmx); return idx >= (int)g_rows.size(); }
+    bool IsButton() const { return key < 0; }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** pp) override {
         if (id == __uuidof(IUnknown) || id == __uuidof(IRawElementProviderSimple)) *pp = static_cast<IRawElementProviderSimple*>(this);
         else if (id == __uuidof(IRawElementProviderFragment)) *pp = static_cast<IRawElementProviderFragment*>(this);
@@ -1058,39 +1107,39 @@ public:
     HRESULT STDMETHODCALLTYPE GetPatternProvider(PATTERNID p, IUnknown** r) override { *r = nullptr; if (p == UIA_InvokePatternId && IsButton()) { *r = static_cast<IInvokeProvider*>(this); AddRef(); } return S_OK; }
     HRESULT STDMETHODCALLTYPE GetPropertyValue(PROPERTYID id, VARIANT* v) override {
         v->vt = VT_EMPTY; std::lock_guard<std::mutex> lk(g_rmx); int n = (int)g_rows.size();
-        if (idx >= n + 2) return (HRESULT)0x80040201; // UIA_E_ELEMENTNOTAVAILABLE
-        bool btn = idx >= n;
+        if (key >= n || key < -2) return (HRESULT)0x80040201; // UIA_E_ELEMENTNOTAVAILABLE
+        bool btn = key < 0, refresh = key == -1; int index = btn ? n + (-key - 1) : key;
         switch (id) {
-        case UIA_NamePropertyId: v->vt = VT_BSTR; v->bstrVal = SysAllocString(btn ? (idx == n ? L"Refresh" : L"Bluetooth settings") : g_rows[idx].spoken.c_str()); break;
+        case UIA_NamePropertyId: v->vt = VT_BSTR; v->bstrVal = SysAllocString(btn ? (refresh ? L"Refresh" : L"Bluetooth & devices settings") : g_rows[key].spoken.c_str()); break;
         case UIA_ControlTypePropertyId: v->vt = VT_I4; v->lVal = btn ? UIA_ButtonControlTypeId : UIA_ListItemControlTypeId; break;
-        case UIA_AutomationIdPropertyId: { std::wstring a = btn ? (idx == n ? L"Refresh" : L"BluetoothSettings") : L"Device" + std::to_wstring(idx); v->vt = VT_BSTR; v->bstrVal = SysAllocString(a.c_str()); break; }
+        case UIA_AutomationIdPropertyId: { std::wstring a = btn ? (refresh ? L"Refresh" : L"BluetoothSettings") : L"Device" + std::to_wstring(key); v->vt = VT_BSTR; v->bstrVal = SysAllocString(a.c_str()); break; }
         case UIA_IsKeyboardFocusablePropertyId: v->vt = VT_BOOL; v->boolVal = VARIANT_TRUE; break;
-        case UIA_HasKeyboardFocusPropertyId: v->vt = VT_BOOL; v->boolVal = (g_ui.focus == idx && GetFocus() == g_fly) ? VARIANT_TRUE : VARIANT_FALSE; break;
-        case UIA_HelpTextPropertyId: if (btn) { v->vt = VT_BSTR; v->bstrVal = SysAllocString(idx == n ? L"Read all devices again" : L"Open Bluetooth & devices in Settings"); } break;
+        case UIA_HasKeyboardFocusPropertyId: v->vt = VT_BOOL; v->boolVal = (g_ui.focus == index && GetFocus() == g_fly) ? VARIANT_TRUE : VARIANT_FALSE; break;
+        case UIA_HelpTextPropertyId: if (btn) { v->vt = VT_BSTR; v->bstrVal = SysAllocString(refresh ? L"Read all devices again" : L"Open Bluetooth & devices in Settings"); } break;
         }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE get_HostRawElementProvider(IRawElementProviderSimple** r) override { *r = nullptr; return S_OK; }
     HRESULT STDMETHODCALLTYPE Navigate(NavigateDirection d, IRawElementProviderFragment** r) override {
-        *r = nullptr; int n = ElemCount();
+        *r = nullptr; int n = ElemCount(), i = IndexFromKey(key);
         if (d == NavigateDirection_Parent) { *r = g_root; g_root->AddRef(); }
-        else if (d == NavigateDirection_NextSibling && idx + 1 < n) *r = new Elem(idx + 1);
-        else if (d == NavigateDirection_PreviousSibling && idx > 0) *r = new Elem(idx - 1);
+        else if (i >= 0 && d == NavigateDirection_NextSibling && i + 1 < n) *r = new Elem(i + 1);
+        else if (i >= 0 && d == NavigateDirection_PreviousSibling && i > 0) *r = new Elem(i - 1);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetRuntimeId(SAFEARRAY** r) override {
         *r = SafeArrayCreateVector(VT_I4, 0, 2); if (!*r) return E_OUTOFMEMORY;
-        LONG i0 = 0, i1 = 1, a = UiaAppendRuntimeId, b = idx; SafeArrayPutElement(*r, &i0, &a); SafeArrayPutElement(*r, &i1, &b); return S_OK;
+        LONG i0 = 0, i1 = 1, a = UiaAppendRuntimeId, b = key < 0 ? 1000 - key : key; SafeArrayPutElement(*r, &i0, &a); SafeArrayPutElement(*r, &i1, &b); return S_OK;
     }
     HRESULT STDMETHODCALLTYPE get_BoundingRectangle(UiaRect* r) override {
-        G::RectF rc; { std::lock_guard<std::mutex> lk(g_rmx); int n = (int)g_rows.size(); if (idx >= n + 2) return (HRESULT)0x80040201; rc = idx < n ? g_layout.rows[idx] : idx == n ? g_layout.btnRefresh : g_layout.btnSettings; }
+        G::RectF rc; { std::lock_guard<std::mutex> lk(g_rmx); int n = (int)g_rows.size(); if (key >= n || key < -2) return (HRESULT)0x80040201; rc = key >= 0 ? g_layout.rows[key] : key == -1 ? g_layout.btnRefresh : g_layout.btnSettings; }
         POINT p{0, 0}; ClientToScreen(g_fly, &p);
         *r = UiaRect{p.x + rc.X * g_scale, p.y + rc.Y * g_scale, rc.Width * g_scale, rc.Height * g_scale}; return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetEmbeddedFragmentRoots(SAFEARRAY** r) override { *r = nullptr; return S_OK; }
-    HRESULT STDMETHODCALLTYPE SetFocus() override { g_ui.focus = idx; ::SetFocus(g_fly); InvalidateRect(g_fly, nullptr, FALSE); return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetFocus() override;
     HRESULT STDMETHODCALLTYPE get_FragmentRoot(IRawElementProviderFragmentRoot** r) override { *r = g_root; g_root->AddRef(); return S_OK; }
-    HRESULT STDMETHODCALLTYPE Invoke() override { if (!IsButton()) return E_FAIL; ::Invoke(idx); return S_OK; }
+    HRESULT STDMETHODCALLTYPE Invoke() override { int i = IndexFromKey(key); if (!IsButton() || i < 0) return E_FAIL; ::Invoke(i); return S_OK; }
 };
 HRESULT RootProv::Navigate(NavigateDirection d, IRawElementProviderFragment** r) {
     *r = nullptr; int n = ElemCount();
@@ -1109,6 +1158,8 @@ HRESULT RootProv::ElementProviderFromPoint(double x, double y, IRawElementProvid
 }
 HRESULT RootProv::GetFocus(IRawElementProviderFragment** r) { *r = g_ui.focus >= 0 && g_ui.focus < ElemCount() ? new Elem(g_ui.focus) : nullptr; return S_OK; }
 static void RaiseFocus() { if (g_ui.focus < 0 || !UiaClientsAreListening()) return; Elem* e = new Elem(g_ui.focus); UiaRaiseAutomationEvent(e, UIA_AutomationFocusChangedEventId); e->Release(); }
+static void RaiseFocus();
+HRESULT Elem::SetFocus() { int i = IndexFromKey(key); if (i < 0) return (HRESULT)0x80040201; g_ui.focus = i; g_ui.focusVisible = true; ::SetFocus(g_fly); InvalidateRect(g_fly, nullptr, FALSE); RaiseFocus(); return S_OK; }
 static void RaiseChildrenChanged() { if (g_root && UiaClientsAreListening()) UiaRaiseStructureChangedEvent(g_root, StructureChangeType_ChildrenInvalidated, nullptr, 0); }
 
 static HWND g_tt = nullptr;
@@ -1123,8 +1174,9 @@ static void EnsureTooltips(const Theme& t) {
         HANDLE ctx = pCreate ? pCreate(&ac) : INVALID_HANDLE_VALUE; ULONG_PTR cookie = 0; bool act = ctx != INVALID_HANDLE_VALUE && pActivate && pActivate(ctx, &cookie);
         INITCOMMONCONTROLSEX ic{sizeof ic, ICC_WIN95_CLASSES}; InitCommonControlsEx(&ic);
         g_tt = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0, 0, 0, 0, g_fly, nullptr, g_hi, nullptr);
-        for (UINT id = 1; id <= 2; id++) { TTTOOLINFOW ti{}; ti.cbSize = sizeof ti; ti.uFlags = TTF_SUBCLASS; ti.hwnd = g_fly; ti.uId = id; ti.lpszText = (LPWSTR)(id == 1 ? L"Refresh" : L"Bluetooth settings"); SendMessageW(g_tt, TTM_ADDTOOLW, 0, (LPARAM)&ti); }
+        for (UINT id = 1; id <= 2; id++) { TTTOOLINFOW ti{}; ti.cbSize = sizeof ti; ti.uFlags = TTF_SUBCLASS; ti.hwnd = g_fly; ti.uId = id; ti.lpszText = (LPWSTR)(id == 1 ? L"Refresh" : L"Bluetooth & devices settings"); SendMessageW(g_tt, TTM_ADDTOOLW, 0, (LPARAM)&ti); }
         if (act && pDeactivate) pDeactivate(0, cookie);
+        auto pRelease = (void(WINAPI*)(HANDLE))GetProcAddress(k32, "ReleaseActCtx"); if (ctx != INVALID_HANDLE_VALUE && pRelease) pRelease(ctx);
     }
     if (!g_tt) return;
     SetWindowTheme(g_tt, t.dark && !t.hc ? L"DarkMode_Explorer" : nullptr, nullptr);
@@ -1175,9 +1227,9 @@ static LRESULT CALLBACK FlyProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE && g_open && !g_sticky && GetTickCount64() - g_openTick > 200) CloseFlyout(); return 0;
     case WM_TIMER:
         if (w == TIMER_ANIM) {
-            double t = std::min(1.0, (GetTickCount64() - g_animT0) / kAnimMs), e = 1 - std::pow(1 - t, 3);
+            double t = AnimT(), e = 1 - std::pow(1 - t, 3);
             if (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_LAYERED) SetLayeredWindowAttributes(h, 0, (BYTE)(255 * e), LWA_ALPHA);
-            ApplySize();
+            ApplySize(false);
             if (t >= 1.0) { StopAnim(); ApplySize(); InvalidateRect(h, nullptr, FALSE); }
         }
         return 0;
@@ -1198,17 +1250,20 @@ static void OpenFlyout(bool byKeyboard) {
     int cx = (g_anchor.left + g_anchor.right) / 2, cy = (g_anchor.top + g_anchor.bottom) / 2;
     int d[4] = {cx - mi.rcMonitor.left, cy - mi.rcMonitor.top, mi.rcMonitor.right - cx, mi.rcMonitor.bottom - cy}; g_edge = 3; int best = d[3];
     for (int i : {0, 1, 2}) if (d[i] < best) { best = d[i]; g_edge = i; }
+    APPBARDATA abd{sizeof abd};   // prefer the taskbar's real edge when it is on this monitor
+    if (SHAppBarMessage(ABM_GETTASKBARPOS, &abd) && MonitorFromRect(&abd.rc, MONITOR_DEFAULTTONEAREST) == mon && abd.uEdge <= 3) g_edge = (int)abd.uEdge;
     if (!g_fly) { g_fly = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kFlyClass, L"BeforeEmpty", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, g_hi, nullptr); g_root = new RootProv(); g_root->hwnd = g_fly; }
     SetDwm(g_fly, g_theme); EnsureTooltips(g_theme);
-    {   // a fresh open: everything is "remembered" until read again during this open
+    bool reread = GetTickCount64() - g_lastKick >= 3000 || g_lastKick == 0;   // re-opened within 3 s: keep the readings just taken
+    if (reread) {   // a fresh open: everything is "remembered" until read again during this open
         std::lock_guard<std::mutex> lk(g_mx); g_m.gattBusy = true;
         for (auto& dv : g_m.devs) { for (auto& v : dv.v) v.src = 0; dv.state = dv.src == S_BT ? RX_IDLE : RX_READING; }
     }
     g_ui = UiState{}; if (byKeyboard) { g_ui.focus = 0; g_ui.focusVisible = true; }
-    g_open = true; g_openTick = GetTickCount64();
-    KickAll();
+    g_open = true; g_openTick = GetTickCount64(); g_target = RECT{};
+    if (reread) KickAll();
     bool anim = AnimationsOn() && !byKeyboard;   // never animate keyboard-initiated actions
-    if (anim) { SetWindowLongW(g_fly, GWL_EXSTYLE, GetWindowLongW(g_fly, GWL_EXSTYLE) | WS_EX_LAYERED); SetLayeredWindowAttributes(g_fly, 0, 0, LWA_ALPHA); g_anim = true; g_animT0 = GetTickCount64(); }
+    if (anim) { SetWindowLongW(g_fly, GWL_EXSTYLE, GetWindowLongW(g_fly, GWL_EXSTYLE) | WS_EX_LAYERED); SetLayeredWindowAttributes(g_fly, 0, 0, LWA_ALPHA); g_anim = true; g_animT0 = GetTickCount64(); QueryPerformanceCounter(&g_animQ0); }
     ApplySize();
     SetWindowPos(g_fly, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     SetForegroundWindow(g_fly); SetFocus(g_fly);
@@ -1256,9 +1311,22 @@ static bool RenderIconBits(int sz, bool light, int id, float stroke, std::vector
     }
     SelectObject(mdc, old); DeleteObject(dib); DeleteDC(mdc); ReleaseDC(nullptr, sdc); return ok;
 }
-static HICON MakeTrayIcon(int sz, bool light) {
-    std::vector<uint32_t> px;   // 16 px: the hinted Fluent glyph is the crispest; 20 px and up: the Lucide vector icon used in the panel
-    if (sz == 16) RenderIconBits(sz, light, IC_TRAY16, 1.f, px); else RenderIconBits(sz, light, IC_BATTERY, std::max(1.f, std::round(sz / 12.f)), px);
+static bool g_trayLow = false;
+static HICON MakeTrayIcon(int sz, bool light, bool low = false) {
+    std::vector<uint32_t> px;   // 16 px: hand-fitted mark on whole pixels; larger: the vector mark with the same relative weight
+    if (sz == 16) RenderIconBits(sz, light, IC_TRAY16, 1.f, px); else RenderIconBits(sz, light, IC_BATTERY, sz / 16.f, px);
+    if (low) {   // something is low: a small red dot at the top-right, visible without hovering
+        float r = sz * 0.19f, cx = sz - r - 0.5f, cy = r + 0.5f; uint32_t col = light ? 0xFFC42B1Cu : 0xFFFF6B7Au;
+        for (int y = 0; y < sz; y++) for (int x = 0; x < sz; x++) {
+            float dd = std::sqrt((x + 0.5f - cx) * (x + 0.5f - cx) + (y + 0.5f - cy) * (y + 0.5f - cy));
+            float cov = std::clamp(r + 0.5f - dd, 0.f, 1.f), ring = std::clamp(r + 1.5f - dd, 0.f, 1.f) - cov;   // 1 px clear ring separates it from the mark
+            uint32_t& p = px[(size_t)y * sz + x];
+            if (ring > 0) { float k = 1 - ring; uint32_t a = (uint32_t)((p >> 24) * k), rr = (uint32_t)(((p >> 16) & 255) * k), gg = (uint32_t)(((p >> 8) & 255) * k), bb = (uint32_t)((p & 255) * k); p = (a << 24) | (rr << 16) | (gg << 8) | bb; }
+            if (cov > 0) { uint32_t a = (uint32_t)(255 * cov); uint32_t R = ((col >> 16) & 255) * a / 255, Gc = ((col >> 8) & 255) * a / 255, Bc = (col & 255) * a / 255;
+                float k = 1 - cov; uint32_t pa = (uint32_t)((p >> 24) * k) + a, pr = (uint32_t)(((p >> 16) & 255) * k) + R, pg = (uint32_t)(((p >> 8) & 255) * k) + Gc, pb = (uint32_t)((p & 255) * k) + Bc;
+                p = (std::min(pa, 255u) << 24) | (std::min(pr, 255u) << 16) | (std::min(pg, 255u) << 8) | std::min(pb, 255u); }
+        }
+    }
     for (auto& p : px) { uint32_t a = p >> 24; if (!a) { p = 0; continue; }   // icons take straight (non-premultiplied) alpha
         uint32_t r = std::min(255u, ((p >> 16) & 255) * 255 / a), g = std::min(255u, ((p >> 8) & 255) * 255 / a), b = std::min(255u, (p & 255) * 255 / a); p = (a << 24) | (r << 16) | (g << 8) | b; }
     BITMAPINFO bi{}; bi.bmiHeader = {sizeof(BITMAPINFOHEADER), sz, -sz, 1, 32, BI_RGB}; void* bits = nullptr;
@@ -1271,14 +1339,15 @@ static std::wstring g_tip = L"BeforeEmpty";
 static void TrayAdd() {
     NOTIFYICONDATAW n{}; n.cbSize = sizeof n; n.hWnd = g_msg; n.uID = TRAY_UID; n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     bool light = RegDword(kPers, L"SystemUsesLightTheme", 0) != 0;
-    n.uCallbackMessage = WM_TRAY; HICON old = g_trayIcon; g_trayIcon = MakeTrayIcon(GetSystemMetricsForDpi(SM_CXSMICON, TrayDpi()), light); n.hIcon = g_trayIcon;
+    n.uCallbackMessage = WM_TRAY; HICON old = g_trayIcon; g_trayIcon = MakeTrayIcon(GetSystemMetricsForDpi(SM_CXSMICON, TrayDpi()), light, g_trayLow); n.hIcon = g_trayIcon;
     wcsncpy(n.szTip, g_tip.c_str(), 127);
     if (!Shell_NotifyIconW(NIM_MODIFY, &n)) { Shell_NotifyIconW(NIM_ADD, &n); n.uVersion = NOTIFYICON_VERSION_4; Shell_NotifyIconW(NIM_SETVERSION, &n); }
     if (old) DestroyIcon(old);
 }
 static void UpdateTip() {   // the panel is the source of truth; the tooltip only names the app and flags low batteries (with their read time)
     Snap s = SnapCopy(); auto rows = BuildRows(s, false); std::wstring tip = L"BeforeEmpty";
-    for (auto& r : rows) if (r.low) { std::wstring add = L"\nLow battery: " + r.lowTip; if (tip.size() + add.size() <= 127) tip += add; }
+    bool low = false; for (auto& r : rows) if (r.low) { low = true; std::wstring add = L"\nLow battery: " + r.lowTip; if (tip.size() + add.size() <= 127) tip += add; }
+    if (low != g_trayLow) { g_trayLow = low; if (g_msg) TrayAdd(); }
     if (tip == g_tip) return; g_tip = tip;
     if (g_debug) { std::wstring one = tip; for (auto& c : one) if (c == L'\n') c = L'|'; Log(L"tooltip: %ls", one.c_str()); }
     NOTIFYICONDATAW n{}; n.cbSize = sizeof n; n.hWnd = g_msg; n.uID = TRAY_UID; n.uFlags = NIF_TIP | NIF_SHOWTIP; wcsncpy(n.szTip, g_tip.c_str(), 127);
@@ -1341,18 +1410,18 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_RESULT: {
         bool busy = AnyBusy();
         { std::lock_guard<std::mutex> lk(g_mx); if (g_m.pending && !busy) { g_m.pending = false; g_m.updated = NowEpoch(); } }
-        if (g_open && g_fly) { if (!g_anim) ApplySize(); InvalidateRect(g_fly, nullptr, FALSE); RaiseChildrenChanged(); }
+        if (g_open && g_fly) { if (!g_anim) ApplySize(); Snap sn; std::vector<Row> rows; LayoutOut L; SyncRows(sn, rows, L); InvalidateRect(g_fly, nullptr, FALSE); RaiseChildrenChanged(); }
         if (!busy) UpdateTip();
         return 0; }
     case WM_SETTINGCHANGE: case WM_DISPLAYCHANGE: case WM_THEMECHANGED: TrayAdd(); return 0;
     case WM_COPYDATA: {
         auto* cd = (COPYDATASTRUCT*)l; std::wstring cmd((const wchar_t*)cd->lpData, cd->cbData / sizeof(wchar_t));
-        if (cmd == L"open") { OpenFlyout(false); g_sticky = true; } else if (cmd == L"close") CloseFlyout(); else if (cmd == L"exit") DestroyWindow(h);
+        if (cmd == L"show") OpenFlyout(false); else if (cmd == L"open") { OpenFlyout(false); g_sticky = true; } else if (cmd == L"close") CloseFlyout(); else if (cmd == L"exit") DestroyWindow(h);
         else if (cmd == L"refresh") { if (g_open) KickAll(true); }
         else if (cmd.rfind(L"shot:", 0) == 0) ShotFlyout(cmd.substr(5));
         else if (cmd.rfind(L"key:", 0) == 0 && g_fly) SendMessageW(g_fly, WM_KEYDOWN, (WPARAM)_wtoi(cmd.c_str() + 4), 0);   // dev: drive keyboard focus for UIA checks
         return TRUE; }
-    case WM_DESTROY: StopWatcher(); TrayRemove(); PostQuitMessage(0); return 0;
+    case WM_DESTROY: g_open = false; StopWatcher(); TrayRemove(); { std::lock_guard<std::mutex> lk(g_mx); SaveStateLocked(); } PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
@@ -1378,7 +1447,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (!iconSheet.empty()) { G::GdiplusStartupInput gi; G::GdiplusStartup(&g_gdipToken, &gi, nullptr); IconSheet(iconSheet); G::GdiplusShutdown(g_gdipToken); return 0; }
     HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\BeforeEmpty.Singleton");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {   // forward the command to the running instance and quit
-        HWND t = FindWindowW(kMsgClass, nullptr); if (!t) return 0; if (cmd.empty()) cmd = L"open";
+        HWND t = FindWindowW(kMsgClass, nullptr); if (!t) return 0; if (cmd.empty()) cmd = L"show";
         COPYDATASTRUCT cd{0, (DWORD)(cmd.size() * sizeof(wchar_t)), (PVOID)cmd.data()}; SendMessageW(t, WM_COPYDATA, 0, (LPARAM)&cd); return 0;
     }
     if (!cmd.empty() && !openAfter) return 0;
@@ -1394,5 +1463,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (openAfter) PostMessageW(g_msg, WM_COMMAND, IDM_REFRESH, 0);
     else { static auto ews = (BOOL(WINAPI*)(HANDLE))GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32EmptyWorkingSet"); if (ews) ews(GetCurrentProcess()); }   // idle from the start
     MSG msg; while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-    G::GdiplusShutdown(g_gdipToken); ReleaseMutex(mtx); return 0;
+    ReleaseMutex(mtx); LocalFree(argv);
+    ExitProcess(0);   // worker threads may still be inside a device read; never tear down globals under them
 }
