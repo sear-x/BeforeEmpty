@@ -8,10 +8,11 @@ A tiny Windows 11 tray app that shows the battery of your wireless peripherals (
 </p>
 
 - Native Win32 + Direct2D, one ~450 KB `.exe`, no installer, no runtime, no admin rights, no network, no telemetry.
-- **Zero work while idle**: nothing is polled. Devices are read only when you open the panel (or press Refresh; re-opening within 3 seconds reuses the readings just taken). Measured: ~4 MB private memory before the first open, ~10 MB after, 0 CPU while idle.
+- **Zero work while idle** by default: nothing is polled. Devices are read only when you open the panel (or press Refresh; re-opening within 3 seconds reuses the readings just taken). Measured: ~4 MB private memory before the first open, ~10 MB after, 0 CPU while idle.
+- **Optional low battery notifications** (off by default, see below): one Windows notification per device when it runs low, at a measured cost of 0 CPU between checks.
 - Looks like it shipped with Windows 11: Quick Settings–style panel, follows light / dark mode, your accent colour, transparency, high contrast and per-monitor DPI.
 - Honest readings: a full accent-coloured meter was read just now; a thinner grey meter shows a remembered value with *"Last read 2:05 PM"* (times follow your Windows clock format). Old values are never shown as current.
-- Accessible: full keyboard navigation, focus rings, every row is announced by Narrator as a sentence.
+- Accessible: full keyboard navigation, focus rings, every row is announced by Narrator as a sentence, Narrator hears when a refresh finishes, and the panel follows Windows **Text size**. Long device lists scroll instead of running off the screen.
 
 ## Download
 
@@ -19,7 +20,7 @@ Grab `BeforeEmpty.exe` from the [latest release](../../releases/latest) and run 
 
 The exe is not code-signed, so SmartScreen may warn on first run (**More info → Run anyway**). You can build it yourself instead (below).
 
-**Start with Windows (optional):** press `Win + R`, type `shell:startup`, and put a shortcut to `BeforeEmpty.exe` there.
+**Start with Windows (optional):** right-click the tray icon → **Start with Windows**.
 
 ## What it can read
 
@@ -38,14 +39,25 @@ Bluetooth devices not connected for more than 7 days are hidden, and so are Blue
 
 ## Safety
 
-BeforeEmpty never writes settings to a device. The only things it ever sends are read requests: GATT reads, standard HID *Get Report* for the battery value, and the two fixed ATK read frames. Nothing leaves your PC. The last readings are cached in `%LOCALAPPDATA%\BeforeEmpty\state.txt` so the panel can show "last read" values.
+BeforeEmpty never writes settings to a device. The only things it ever sends are read requests: GATT reads, standard HID *Get Report* for the battery value, and the two fixed ATK read frames. Nothing leaves your PC. The last readings are cached in `%LOCALAPPDATA%\BeforeEmpty\state.txt` so the panel can show "last read" values; your choices live in `settings.txt` beside it. **Start with Windows** adds a `BeforeEmpty` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (and removes it, or a Startup-folder shortcut to the app, when turned off). Nothing else on your PC is changed.
+
+## Low battery notifications (optional)
+
+Right-click the tray icon → **Low battery notifications**. While it is on, BeforeEmpty:
+
+- listens for the battery level Windows already keeps for paired Bluetooth devices (event-driven: no polling, no Bluetooth traffic of its own);
+- every 20 minutes, and only if you used the PC in that time, sends the same single read request to plugged-in receivers as opening the panel does (an asleep device simply doesn't answer, so it is not woken);
+- shows one notification per device when it drops to the **Low battery level** (10 / 15 / 20 / 30 %, default 20 %), and not again until it has been charged.
+
+Measured on a Lenovo LOQ laptop: 0 ms CPU between checks, ~12–15 ms CPU per receiver check, ~7.5 MB private memory. Earbud cases report their battery only while the case is open, so a case warning comes from the last time the panel saw it.
 
 ## Use
 
 - **Click** the tray icon (or select it and press **Enter**) to open the panel; click outside or press **Esc** to close.
 - In the panel: **Tab / arrow keys** move focus, **Enter** activates, **F5** refreshes.
-- Right-click the tray icon for **Refresh** and **Exit**.
-- Hovering the tray icon shows only the app name, plus a line for any device that's low; the tray icon also gets a small red dot while something is low.
+- Right-click the tray icon for **Refresh**, **Low battery notifications**, **Low battery level**, **Start with Windows** and **Exit**.
+- Hovering the tray icon shows only the app name, plus a line for any device that's low (earbud cases included); the tray icon also gets a small red dot while something is low.
+- The footer says how many devices were actually read just now ("Updated 2 of 3 just now"); the others show their last reading in grey, with when it was taken.
 
 ## Build
 
@@ -56,11 +68,11 @@ Requires an [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) clang whose sys
 .\build.ps1 -Clang C:\llvm-mingw\bin\clang++.exe
 ```
 
-Developer switches: `--debug` (log to `%LOCALAPPDATA%\BeforeEmpty\debug.log`), `--open` / `--close` / `--exit` / `--refresh` (sent to the running instance), `--shot <png>`, `--force-light`, `--force-alpha`, `--offline`.
+Developer switches: `--debug` (log to `%LOCALAPPDATA%\BeforeEmpty\debug.log`), `--open` / `--close` / `--exit` / `--refresh` / `--bg-read` (sent to the running instance), `--shot <png>`, `--force-light`, `--force-alpha`, `--text-scale <1–2.25>`, `--offline`, `--fixture` / `--fixture-many` / `--fixture-bt-off` / `--fixture-empty` (synthetic devices, no device I/O).
 
 ## Uninstall
 
-Right-click the tray icon → **Exit**, delete `BeforeEmpty.exe`, any startup shortcut you made, and `%LOCALAPPDATA%\BeforeEmpty`.
+Right-click the tray icon → turn off **Start with Windows**, then **Exit**. Delete `BeforeEmpty.exe` and `%LOCALAPPDATA%\BeforeEmpty` (readings cache and settings).
 
 ## License
 
