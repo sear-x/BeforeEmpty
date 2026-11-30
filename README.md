@@ -20,7 +20,7 @@ Grab `BeforeEmpty.exe` from the [latest release](../../releases/latest) and run 
 
 The exe is not code-signed, so SmartScreen may warn on first run (**More info → Run anyway**). You can build it yourself instead (below).
 
-**Start with Windows (optional):** right-click the tray icon → **Start with Windows**.
+**Start with Windows (optional):** open the panel, select the **gear** button and turn on **Start with Windows**.
 
 ## What it can read
 
@@ -43,7 +43,7 @@ BeforeEmpty never writes settings to a device. The only things it ever sends are
 
 ## Low battery notifications (optional)
 
-Right-click the tray icon → **Low battery notifications**. While it is on, BeforeEmpty:
+Open the panel, select the **gear** button and turn on **Low battery notifications**. While it is on, BeforeEmpty:
 
 - listens for the battery level Windows already keeps for paired Bluetooth devices (event-driven: no polling, no Bluetooth traffic of its own);
 - every 20 minutes, and only if you used the PC in that time, sends the same single read request to plugged-in receivers as opening the panel does (an asleep device simply doesn't answer, so it is not woken);
@@ -55,7 +55,8 @@ Measured on a Lenovo LOQ laptop: 0 ms CPU between checks, ~12–15 ms CPU per re
 
 - **Click** the tray icon (or select it and press **Enter**) to open the panel; click outside or press **Esc** to close.
 - In the panel: **Tab / arrow keys** move focus, **Enter** activates, **F5** refreshes.
-- Right-click the tray icon for **Refresh**, **Low battery notifications**, **Low battery level**, **Start with Windows** and **Exit**.
+- **Settings:** the gear button in the panel's footer opens the Settings page: **Low battery notifications** and **Start with Windows** switches, and the **Low battery level** (10 / 15 / 20 / 30 %). Changes apply immediately; **Back** or **Esc** returns to your devices.
+- Right-click the tray icon for **Refresh** and **Exit**.
 - Hovering the tray icon shows only the app name, plus a line for any device that's low (earbud cases included); the tray icon also gets a small red dot while something is low.
 - The footer says how many devices were actually read just now ("Updated 2 of 3 just now"); the others show their last reading in grey, with when it was taken.
 
@@ -72,7 +73,7 @@ Developer switches: `--debug` (log to `%LOCALAPPDATA%\BeforeEmpty\debug.log`), `
 
 ## Uninstall
 
-Right-click the tray icon → turn off **Start with Windows**, then **Exit**. Delete `BeforeEmpty.exe` and `%LOCALAPPDATA%\BeforeEmpty` (readings cache and settings).
+In the panel's Settings page (gear), turn off **Start with Windows**; then right-click the tray icon → **Exit**. Delete `BeforeEmpty.exe` and `%LOCALAPPDATA%\BeforeEmpty` (readings cache and settings).
 
 ## License
 

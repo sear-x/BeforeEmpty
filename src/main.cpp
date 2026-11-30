@@ -62,7 +62,7 @@ enum { IDM_REFRESH = 101, IDM_EXIT = 102, IDM_WATCH = 103, IDM_STARTUP = 104, ID
 static const int kLowChoices[] = {10, 15, 20, 30};
 static const wchar_t* kMsgClass = L"BeforeEmptyTrayMsg";
 static const wchar_t* kFlyClass = L"BeforeEmptyFlyout";
-static const wchar_t* kVersion = L"1.1.0";
+static const wchar_t* kVersion = L"1.1.1";
 static const float kBaseW = 360.f;             // flyout width (DIP) at 100 % text size, same as Quick Settings
 static const float kPad = 16.f;                // horizontal padding
 static const int64_t kWeek = 7 * 24 * 3600;
@@ -80,6 +80,7 @@ static const int64_t kWeek = 7 * 24 * 3600;
 #define GL_BLUETOOTH L""
 #define GL_REFRESH   L""
 #define GL_SETTINGS  L""
+#define GL_BACK      L"\uE72B"
 #define GL_BOLT      L""
 #define GL_TRAY      GL_HEADPHONE   // crispest Fluent glyph at 16 px (the "devices" glyph E772 is mush at 16 px)
 
@@ -800,6 +801,7 @@ static std::vector<Row> BuildRows(const Snap& s, bool forFlyout) {
 struct Theme {
     bool dark = true, alpha = false, hc = false;
     G::Color content, footer, border, divider, text, text2, text3, accent, track, stale, crit, focusOuter, focusInner, btnHover, btnPress, btnGlyph;
+    G::Color onAccent, strong;   // text/glyph on an accent fill (toggle knob, radio dot); strong control stroke (off toggle, empty radio)
 };
 static DWORD RegDword(const wchar_t* sub, const wchar_t* name, DWORD def) { DWORD v = def, sz = sizeof v; RegGetValueW(HKEY_CURRENT_USER, sub, name, RRF_RT_REG_DWORD, nullptr, &v, &sz); return v; }
 static const wchar_t* kPers = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
@@ -816,7 +818,7 @@ static Theme LoadTheme() {
         t.dark = true; t.alpha = false;
         t.content = t.footer = Sys(COLOR_WINDOW); t.border = t.divider = t.text = t.text2 = t.text3 = t.track = t.focusOuter = Sys(COLOR_WINDOWTEXT);
         t.accent = t.crit = Sys(COLOR_HIGHLIGHT); t.stale = Sys(COLOR_GRAYTEXT); t.focusInner = Sys(COLOR_WINDOW);
-        t.btnHover = t.btnPress = Sys(COLOR_HIGHLIGHT); t.btnGlyph = Sys(COLOR_WINDOWTEXT);
+        t.btnHover = t.btnPress = Sys(COLOR_HIGHLIGHT); t.btnGlyph = Sys(COLOR_WINDOWTEXT); t.onAccent = Sys(COLOR_HIGHLIGHTTEXT); t.strong = Sys(COLOR_WINDOWTEXT);
         return t;
     }
     t.dark = g_forceLight ? false : RegDword(kPers, L"SystemUsesLightTheme", 0) == 0;
@@ -830,6 +832,7 @@ static Theme LoadTheme() {
         t.track = G::Color(255, 120, 120, 120); t.stale = G::Color(255, 160, 160, 160); t.crit = G::Color(255, 255, 153, 164);
         t.accent = G::Color(255, 96, 205, 255); t.focusOuter = G::Color(255, 255, 255, 255); t.focusInner = G::Color(255, 0, 0, 0);
         t.btnHover = G::Color(15, 255, 255, 255); t.btnPress = G::Color(10, 255, 255, 255); t.btnGlyph = t.text;
+        t.onAccent = G::Color(255, 0, 0, 0); t.strong = G::Color(255, 154, 154, 154);   // Fluent dark: TextOnAccentFillColorPrimary, ControlStrongStrokeColorDefault
     } else {
         t.content = t.alpha ? G::Color(184, 249, 249, 249) : G::Color(255, 249, 249, 249);
         t.footer = t.alpha ? G::Color(204, 236, 236, 236) : G::Color(255, 238, 238, 238);
@@ -838,6 +841,7 @@ static Theme LoadTheme() {
         t.track = G::Color(255, 138, 138, 138); t.stale = G::Color(255, 120, 120, 120); t.crit = G::Color(255, 196, 43, 28);
         t.accent = G::Color(255, 0, 95, 184); t.focusOuter = G::Color(255, 0, 0, 0); t.focusInner = G::Color(255, 255, 255, 255);
         t.btnHover = G::Color(10, 0, 0, 0); t.btnPress = G::Color(6, 0, 0, 0); t.btnGlyph = t.text;
+        t.onAccent = G::Color(255, 255, 255, 255); t.strong = G::Color(255, 134, 134, 134);   // Fluent light
     }
     AccentFromPalette(t.dark, t.accent);
     return t;
@@ -857,8 +861,25 @@ static float EmptyH() { return 34.f + 42.f * g_ts + (g_ts > 1.4f ? 18.f * g_ts :
 static float FooterH() { return std::max(48.f, std::round(24.f + 16.f * g_ts)); }
 static float g_maxH = 100000.f;   // panel height cap (DIP), set per open: 75 % of the work area; the list scrolls beyond it
 // Row rects are in list-content coordinates (before scrolling); everything at or below viewH is the fixed footer.
-struct LayoutOut { std::vector<G::RectF> rows; G::RectF footer, btnRefresh, btnSettings; float W = 0, h = 0, viewH = 0, contentH = 0; };
+struct LayoutOut {
+    std::vector<G::RectF> rows; G::RectF footer, btnRefresh, btnSettings, btnOptions; float W = 0, h = 0, viewH = 0, contentH = 0;
+    G::RectF sBack, sTitle, sWatch, sLevel, sStart, sOpt[4];   // Settings page (content coordinates)
+};
+static int g_view = 0;   // 0 = devices, 1 = Settings page (gear); UI thread only
+static LayoutOut LayoutSettings() {   // Quick Settings sub-page anatomy: back + title, then plain rows (no cards)
+    LayoutOut o; o.W = PanelW(); float y = kListPadV, rh = 22.f + 38.f * g_ts;
+    o.sBack = G::RectF(12, y + 4, 32, 32); o.sTitle = G::RectF(52, y, o.W - 52 - kPad, 40); y += 44;
+    o.sWatch = G::RectF(6, y, o.W - 12, rh); y += rh;
+    float lh = 58.f + 38.f * g_ts, oy = y + 10 + 38.f * g_ts + 4, cw = (o.W - 2 * kPad) / 4;
+    o.sLevel = G::RectF(6, y, o.W - 12, lh); for (int i = 0; i < 4; i++) o.sOpt[i] = G::RectF(kPad + i * cw, oy, cw, 32); y += lh;
+    o.sStart = G::RectF(6, y, o.W - 12, rh); y += rh;
+    y += kListPadV; o.contentH = y;
+    float fh = FooterH(); o.viewH = std::round(std::max(std::min(y, 120.f), std::min(y, g_maxH - fh)));
+    o.footer = G::RectF(0, o.viewH, o.W, fh);   // footer shows the version; no buttons on this page
+    o.h = o.viewH + fh; return o;
+}
 static LayoutOut Layout(const std::vector<Row>& rows) {
+    if (g_view == 1) return LayoutSettings();
     LayoutOut o; o.W = PanelW(); float y = kListPadV;
     if (rows.empty()) y += EmptyH();
     for (auto& r : rows) { float h = RowHeight(r); o.rows.push_back(G::RectF(6, y, o.W - 12, h)); y += h; }
@@ -866,7 +887,8 @@ static LayoutOut Layout(const std::vector<Row>& rows) {
     float fh = FooterH(), minView = std::min(y, kListPadV + 22.f + 38.f * g_ts);   // never smaller than one row
     o.viewH = std::round(std::max(minView, std::min(y, g_maxH - fh)));
     o.footer = G::RectF(0, o.viewH, o.W, fh);
-    o.btnSettings = G::RectF(o.W - 8 - 32 - 4, o.viewH + std::round((fh - 32) / 2), 32, 32);
+    o.btnOptions = G::RectF(o.W - 8 - 32 - 4, o.viewH + std::round((fh - 32) / 2), 32, 32);   // BeforeEmpty settings (gear), rightmost as in Quick Settings
+    o.btnSettings = G::RectF(o.btnOptions.X - 4 - 32, o.btnOptions.Y, 32, 32);
     o.btnRefresh = G::RectF(o.btnSettings.X - 4 - 32, o.btnSettings.Y, 32, 32);
     if (o.contentH > o.viewH) for (auto& r : o.rows) r.Width -= 4;   // keep focus rings clear of the scroll indicator
     o.h = o.viewH + fh; return o;
@@ -875,7 +897,10 @@ static float ScrollMax(const LayoutOut& L) { return std::max(0.f, L.contentH - L
 
 // ================================================================ paint
 // Element ids (focus, hover, UIA): device rows use Row::id (> 0); the footer is -1 Refresh, -2 Bluetooth settings, -3 status text.
-enum { ID_NONE = 0, ID_REFRESH = -1, ID_SETTINGS = -2, ID_STATUS = -3 };
+enum { ID_NONE = 0, ID_REFRESH = -1, ID_SETTINGS = -2, ID_STATUS = -3, ID_OPTIONS = -4,   // ID_SETTINGS = Bluetooth settings; ID_OPTIONS = the gear (BeforeEmpty settings)
+       ID_BACK = -10, ID_TITLE = -11, ID_TWATCH = -12, ID_TSTART = -13, ID_LVL0 = -20 };    // Settings page; ID_LVL0 - i = level option i (10/15/20/30 %)
+static bool IsLevelId(int id) { return id <= ID_LVL0 && id > ID_LVL0 - 4; }
+static bool g_startupOn = false;   // cached "Start with Windows" state for the Settings page (refreshed when the page opens / after a change)
 struct UiState { int focus = ID_NONE; bool focusVisible = false; int hot = ID_NONE, pressed = ID_NONE; };
 static UiState g_ui; static float g_scroll = 0.f;   // list scroll offset (DIP)
 static std::wstring EmptyTitle(const Snap& s) { return s.btOff ? L"Bluetooth is off" : L"No recent devices"; }
@@ -1055,7 +1080,50 @@ static void Render(ID2D1RenderTarget* rt, float s, float H, const Snap& sn, cons
     rt->PushAxisAlignedClip(D2D1::RectF(0, 0, W, L.viewH), D2D1_ANTIALIAS_MODE_ALIASED);
     D2D1_MATRIX_3X2_F base; rt->GetTransform(&base); rt->SetTransform(D2D1::Matrix3x2F::Translation(0, -scroll) * base);
     const float textX = kPad + 24 + 12;
-    if (rows.empty()) {
+    auto Ring = [&](const G::RectF& rc, float r) {   // the shared two-tone focus ring
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rc.X + 1, rc.Y + 1, rc.X + rc.Width - 1, rc.Y + rc.Height - 1), r, r), B(t.focusOuter), 2);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rc.X + 2 + one / 2, rc.Y + 2 + one / 2, rc.X + rc.Width - 2 - one / 2, rc.Y + rc.Height - 2 - one / 2), r - 1, r - 1), B(t.focusInner), one);
+    };
+    if (g_view == 1) {   // ---- Settings page
+        auto Hover = [&](int id, const G::RectF& rc) { if (g_ui.hot == id || (g_ui.pressed == id && g_ui.hot == id)) rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rc.X, rc.Y, rc.X + rc.Width, rc.Y + rc.Height), 4, 4), B(g_ui.pressed == id ? t.btnPress : t.btnHover)); };
+        // back + title
+        Hover(ID_BACK, L.sBack);
+        Icon(GL_BACK, TF_ICON16, 16, t.hc && g_ui.hot == ID_BACK ? Sys(COLOR_HIGHLIGHTTEXT) : t.btnGlyph, L.sBack.X + 16, L.sBack.Y + 16);
+        if (g_ui.focusVisible && g_ui.focus == ID_BACK) Ring(G::RectF(L.sBack.X - 2, L.sBack.Y - 2, 36, 36), 5);
+        T(L"Settings", TF_STRONG, t.text, L.sTitle.X, L.sTitle.Y, L.sTitle.Width, L.sTitle.Height);
+        // Fluent ToggleSwitch: 40x20 pill; off = strong stroke + knob, on = accent fill + knob on accent; knob grows on hover
+        auto Switch = [&](float x, float cy, bool on, bool hot) {
+            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x, cy - 10, x + 40, cy + 10), 10, 10);
+            float kr = hot ? 7.f : 6.f;
+            if (on) { rt->FillRoundedRectangle(rr, B(t.accent)); rt->FillEllipse(D2D1::Ellipse({x + 30, cy}, kr, kr), B(t.onAccent)); }
+            else { D2D1_ROUNDED_RECT ri = D2D1::RoundedRect(D2D1::RectF(x + one / 2, cy - 10 + one / 2, x + 40 - one / 2, cy + 10 - one / 2), 10, 10); rt->DrawRoundedRectangle(ri, B(t.strong), one); rt->FillEllipse(D2D1::Ellipse({x + 10, cy}, kr, kr), B(t.strong)); }
+        };
+        auto ToggleRow = [&](int id, const G::RectF& rc, const wchar_t* name, const wchar_t* cap, bool on) {
+            Hover(id, rc); float sw = std::ceil(std::max(Meas(L"On", TF_BODY), Meas(L"Off", TF_BODY))) + 1, tw = W - kPad - 40 - 8 - sw - 12 - kPad;   // the state word is measured, never clipped
+            T(name, TF_BODY, t.text, kPad, rc.Y + 10, tw, NameH());
+            T(cap, TF_CAP, t.text2, kPad, rc.Y + 10 + NameH(), tw, CapH());
+            T(on ? L"On" : L"Off", TF_BODY, t.text, W - kPad - 40 - 8 - sw, rc.Y, sw, rc.Height, DWRITE_TEXT_ALIGNMENT_TRAILING);   // state word, as Windows does
+            Switch(px(W - kPad - 40), px(rc.Y + rc.Height / 2), on, g_ui.hot == id);
+            if (g_ui.focusVisible && g_ui.focus == id) Ring(rc, 4);
+        };
+        ToggleRow(ID_TWATCH, L.sWatch, L"Low battery notifications", L"One alert per device when it runs low", g_set.watch);
+        {   // Low battery level: Fluent RadioButtons, one row of four
+            const G::RectF& rc = L.sLevel;
+            T(L"Low battery level", TF_BODY, t.text, kPad, rc.Y + 10, W - 2 * kPad, NameH());
+            T(L"Devices at or below this show as low", TF_CAP, t.text2, kPad, rc.Y + 10 + NameH(), W - 2 * kPad, CapH());
+            for (int i = 0; i < 4; i++) {
+                const G::RectF& o = L.sOpt[i]; int id = ID_LVL0 - i; bool sel = g_set.low == kLowChoices[i], hot = g_ui.hot == id;
+                float cx = px(o.X + 10), cy = px(o.Y + o.Height / 2);
+                if (sel) { rt->FillEllipse(D2D1::Ellipse({cx, cy}, 10, 10), B(t.accent)); float r = hot ? 5.f : 4.f; rt->FillEllipse(D2D1::Ellipse({cx, cy}, r, r), B(t.onAccent)); }
+                else { if (hot) rt->FillEllipse(D2D1::Ellipse({cx, cy}, 10, 10), B(t.btnHover)); rt->DrawEllipse(D2D1::Ellipse({cx, cy}, 10 - one / 2, 10 - one / 2), B(t.strong), one); }
+                wchar_t lb[8]; swprintf(lb, 8, L"%d%%", kLowChoices[i]);
+                T(lb, TF_BODY, t.text, o.X + 28, o.Y, o.Width - 30, o.Height);
+                if (g_ui.focusVisible && g_ui.focus == id) Ring(G::RectF(o.X - 4, o.Y, std::min(o.Width, 28 + Meas(lb, TF_BODY) + 10), o.Height), 4);
+            }
+        }
+        ToggleRow(ID_TSTART, L.sStart, L"Start with Windows", L"Open BeforeEmpty when you sign in", g_startupOn);
+    }
+    if (g_view == 0 && rows.empty()) {
         float y = kListPadV, tw = W - 2 * kPad;
         T(EmptyTitle(sn), TF_STRONG, t.text, kPad, y + 14, tw, NameH());
         std::wstring body = EmptyBody(sn);
@@ -1063,7 +1131,7 @@ static void Render(ID2D1RenderTarget* rt, float s, float H, const Snap& sn, cons
         T(body, TF_CAP, t.text2, kPad, y + 14 + 24 * ts, tw, 40 * ts);
         if (g_tf[TF_CAP]) { g_tf[TF_CAP]->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); g_tf[TF_CAP]->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER); }
     }
-    for (size_t i = 0; i < rows.size(); i++) {
+    for (size_t i = 0; i < rows.size() && g_view == 0; i++) {
         const Row& r = rows[i]; const G::RectF& rc = L.rows[i]; float y = rc.Y;
         if (y - scroll > L.viewH || y + rc.Height - scroll < 0) continue;   // off screen
         const int ic = IconFor(r.kind, r.src); const float stroke24 = std::max(1.f, std::round(1.75f * s)) / s;
@@ -1090,10 +1158,7 @@ static void Render(ID2D1RenderTarget* rt, float s, float H, const Snap& sn, cons
             T(r.line1, TF_CAP, t.text2, textX, y + 10 + NameH(), textW, CapH());
             DrawMeter(rightX - mw, y + 10 + NameH() + 9 * ts, mw, r.meters[0].v);
         }
-        if (g_ui.focusVisible && g_ui.focus == r.id) {
-            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rc.X + 1, rc.Y + 1, rc.X + rc.Width - 1, rc.Y + rc.Height - 1), 4, 4), B(t.focusOuter), 2);
-            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(rc.X + 2 + one / 2, rc.Y + 2 + one / 2, rc.X + rc.Width - 2 - one / 2, rc.Y + rc.Height - 2 - one / 2), 3, 3), B(t.focusInner), one);
-        }
+        if (g_ui.focusVisible && g_ui.focus == r.id) Ring(rc, 4);
     }
     rt->SetTransform(base); rt->PopAxisAlignedClip();
     if (ScrollMax(L) > 0) {   // Fluent's collapsed scroll indicator: a thin pill at the right edge, always shown while the list overflows
@@ -1101,13 +1166,15 @@ static void Render(ID2D1RenderTarget* rt, float s, float H, const Snap& sn, cons
         rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(W - 6, ty, W - 4, ty + th), 1, 1), B(t.text3));
     }
     // ---- footer: status text + subtle icon buttons
-    T(StatusText(sn, rows), TF_CAP, t.text2, kPad, L.footer.Y, L.btnRefresh.X - 8 - kPad, L.footer.Height);
-    for (int id : {ID_REFRESH, ID_SETTINGS}) {
-        const G::RectF& b = id == ID_REFRESH ? L.btnRefresh : L.btnSettings;
+    if (g_view == 1) T(std::wstring(L"BeforeEmpty ") + kVersion, TF_CAP, t.text2, kPad, L.footer.Y, W - 2 * kPad, L.footer.Height);
+    else T(StatusText(sn, rows), TF_CAP, t.text2, kPad, L.footer.Y, L.btnRefresh.X - 8 - kPad, L.footer.Height);
+    for (int id : {ID_REFRESH, ID_SETTINGS, ID_OPTIONS}) {
+        if (g_view == 1) break;
+        const G::RectF& b = id == ID_REFRESH ? L.btnRefresh : id == ID_SETTINGS ? L.btnSettings : L.btnOptions;
         bool hot = g_ui.hot == id, pressed = g_ui.pressed == id && hot;
         if (hot || pressed) rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(b.X, b.Y, b.X + b.Width, b.Y + b.Height), 4, 4), B(pressed ? t.btnPress : t.btnHover));
         G::Color gc = t.hc && (hot || pressed) ? Sys(COLOR_HIGHLIGHTTEXT) : (pressed ? t.text2 : t.btnGlyph);
-        Icon(id == ID_REFRESH ? GL_REFRESH : GL_BLUETOOTH, TF_ICON16, 16, gc, b.X + b.Width / 2, b.Y + b.Height / 2);
+        Icon(id == ID_REFRESH ? GL_REFRESH : id == ID_SETTINGS ? GL_BLUETOOTH : GL_SETTINGS, TF_ICON16, 16, gc, b.X + b.Width / 2, b.Y + b.Height / 2);
         if (g_ui.focusVisible && g_ui.focus == id) {
             rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(b.X - 1, b.Y - 1, b.X + b.Width + 1, b.Y + b.Height + 1), 5, 5), B(t.focusOuter), 2);
             rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(b.X + one / 2, b.Y + one / 2, b.X + b.Width - one / 2, b.Y + b.Height - one / 2), 4, 4), B(t.focusInner), one);
@@ -1163,7 +1230,7 @@ static void SyncRows(Snap& sn, std::vector<Row>& rows, LayoutOut& L) {   // the 
     g_scroll = std::clamp(g_scroll, 0.f, ScrollMax(L));
     if (g_ui.focus > 0 && std::none_of(rows.begin(), rows.end(), [](const Row& r) { return r.id == g_ui.focus; }))   // focused device went away
         g_ui.focus = rows.empty() ? ID_REFRESH : rows.front().id;
-    std::wstring st = rows.empty() ? EmptyTitle(sn) + L". " + EmptyBody(sn) : StatusText(sn, rows);   // Narrator reads the empty state too
+    std::wstring st = g_view == 1 ? std::wstring(L"BeforeEmpty ") + kVersion : rows.empty() ? EmptyTitle(sn) + L". " + EmptyBody(sn) : StatusText(sn, rows);   // Narrator reads the empty state too
     { std::lock_guard<std::mutex> lk(g_rmx); g_rows = rows; g_layout = L; g_status = st; }
     UpdateTooltipRects();
 }
@@ -1194,7 +1261,7 @@ static void StopAnim() {
     LONG ex = GetWindowLongW(g_fly, GWL_EXSTYLE); if (ex & WS_EX_LAYERED) SetWindowLongW(g_fly, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
 }
 static void CloseFlyout() {
-    if (!g_open.exchange(false)) return; g_sticky = false;
+    if (!g_open.exchange(false)) return; g_sticky = false; g_view = 0;
     StopWatcher(); StopAnim(); ShowWindow(g_fly, SW_HIDE); g_lastClose = GetTickCount64();
     g_ui = UiState{};
     { std::lock_guard<std::mutex> lk(g_mx); SaveStateLocked(); }
@@ -1202,27 +1269,49 @@ static void CloseFlyout() {
 }
 
 // ---------------------------------------------------------------- element geometry + focus (ids, never positions: rows can appear or reorder while reading)
-static std::vector<int> FocusOrder() { std::lock_guard<std::mutex> lk(g_rmx); std::vector<int> v; for (auto& r : g_rows) v.push_back(r.id); v.push_back(ID_REFRESH); v.push_back(ID_SETTINGS); return v; }
-static std::vector<int> UiaOrder() { std::lock_guard<std::mutex> lk(g_rmx); std::vector<int> v; for (auto& r : g_rows) v.push_back(r.id); v.push_back(ID_STATUS); v.push_back(ID_REFRESH); v.push_back(ID_SETTINGS); return v; }
+static std::vector<int> FocusOrder() {
+    if (g_view == 1) return {ID_BACK, ID_TWATCH, ID_LVL0, ID_LVL0 - 1, ID_LVL0 - 2, ID_LVL0 - 3, ID_TSTART};
+    std::lock_guard<std::mutex> lk(g_rmx); std::vector<int> v; for (auto& r : g_rows) v.push_back(r.id); v.push_back(ID_REFRESH); v.push_back(ID_SETTINGS); v.push_back(ID_OPTIONS); return v;
+}
+static std::vector<int> UiaOrder() {
+    if (g_view == 1) return {ID_BACK, ID_TITLE, ID_TWATCH, ID_LVL0, ID_LVL0 - 1, ID_LVL0 - 2, ID_LVL0 - 3, ID_TSTART, ID_STATUS};
+    std::lock_guard<std::mutex> lk(g_rmx); std::vector<int> v; for (auto& r : g_rows) v.push_back(r.id); v.push_back(ID_STATUS); v.push_back(ID_REFRESH); v.push_back(ID_SETTINGS); v.push_back(ID_OPTIONS); return v;
+}
 static int RowIndexLocked(int id) { for (size_t i = 0; i < g_rows.size(); i++) if (g_rows[i].id == id) return (int)i; return -1; }
 static bool ElemRectLocked(int id, G::RectF& out) {   // client DIP, scroll applied
+    if (g_view == 1) {
+        const LayoutOut& L = g_layout; G::RectF r;
+        if (id == ID_BACK) r = L.sBack; else if (id == ID_TITLE) r = L.sTitle; else if (id == ID_TWATCH) r = L.sWatch; else if (id == ID_TSTART) r = L.sStart;
+        else if (IsLevelId(id)) r = L.sOpt[ID_LVL0 - id];
+        else if (id == ID_STATUS) { out = G::RectF(kPad, L.footer.Y, L.W - 2 * kPad, L.footer.Height); return true; }
+        else return false;
+        r.Y -= g_scroll; out = r; return true;
+    }
     if (id == ID_REFRESH) { out = g_layout.btnRefresh; return true; }
     if (id == ID_SETTINGS) { out = g_layout.btnSettings; return true; }
+    if (id == ID_OPTIONS) { out = g_layout.btnOptions; return true; }
     if (id == ID_STATUS && g_rows.empty()) { out = G::RectF(kPad, kListPadV, g_layout.W - 2 * kPad, EmptyH()); return true; }   // the empty-state message
     if (id == ID_STATUS) { out = G::RectF(kPad, g_layout.footer.Y, std::max(0.f, g_layout.btnRefresh.X - 8 - kPad), g_layout.footer.Height); return true; }
     int i = RowIndexLocked(id); if (i < 0) return false;
     out = g_layout.rows[i]; out.Y -= g_scroll; return true;
 }
 static void EnsureVisible(int id) {   // keyboard / Narrator focus scrolls its row fully into view
-    std::lock_guard<std::mutex> lk(g_rmx); int i = RowIndexLocked(id); if (i < 0) return;
-    const G::RectF& r = g_layout.rows[i]; float top = r.Y - kListPadV, bottom = r.Y + r.Height + kListPadV;
+    std::lock_guard<std::mutex> lk(g_rmx); G::RectF r;
+    if (g_view == 1) { if (!ElemRectLocked(id, r)) return; r.Y += g_scroll; }
+    else { int i = RowIndexLocked(id); if (i < 0) return; r = g_layout.rows[i]; } float top = r.Y - kListPadV, bottom = r.Y + r.Height + kListPadV;
     if (top < g_scroll) g_scroll = top; else if (bottom > g_scroll + g_layout.viewH) g_scroll = bottom - g_layout.viewH;
     g_scroll = std::clamp(g_scroll, 0.f, ScrollMax(g_layout));
 }
 static int HitTest(float cx, float cy) {   // client px -> element id
     std::lock_guard<std::mutex> lk(g_rmx); float x = cx / g_scale, y = cy / g_scale;
-    if (g_layout.btnRefresh.Contains(x, y)) return ID_REFRESH; if (g_layout.btnSettings.Contains(x, y)) return ID_SETTINGS;
+    if (g_layout.btnRefresh.Contains(x, y)) return ID_REFRESH; if (g_layout.btnSettings.Contains(x, y)) return ID_SETTINGS; if (g_layout.btnOptions.Contains(x, y)) return ID_OPTIONS;
     if (y >= g_layout.viewH) return ID_NONE;
+    if (g_view == 1) {
+        const LayoutOut& L = g_layout; float cy = y + g_scroll;
+        if (L.sBack.Contains(x, cy)) return ID_BACK; if (L.sWatch.Contains(x, cy)) return ID_TWATCH; if (L.sStart.Contains(x, cy)) return ID_TSTART;
+        for (int i = 0; i < 4; i++) if (L.sOpt[i].Contains(x, cy)) return ID_LVL0 - i;
+        return ID_NONE;
+    }
     for (size_t i = 0; i < g_rows.size(); i++) if (g_layout.rows[i].Contains(x, y + g_scroll)) return g_rows[i].id;
     return ID_NONE;
 }
@@ -1263,40 +1352,67 @@ public:
 };
 static RootProv* g_root = nullptr;
 static const HRESULT kNotAvailable = (HRESULT)0x80040201;   // UIA_E_ELEMENTNOTAVAILABLE
-class Elem : public IRawElementProviderSimple, public IRawElementProviderFragment, public IInvokeProvider {
+class Elem : public IRawElementProviderSimple, public IRawElementProviderFragment, public IInvokeProvider, public IToggleProvider, public ISelectionItemProvider {
     LONG ref_ = 1;
 public:
-    int id;   // Row::id, or ID_REFRESH / ID_SETTINGS / ID_STATUS
+    int id;   // Row::id, or ID_REFRESH / ID_SETTINGS / ID_OPTIONS / ID_STATUS
     explicit Elem(int i) : id(i) {}
     ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
     ULONG STDMETHODCALLTYPE Release() override { LONG r = InterlockedDecrement(&ref_); if (!r) delete this; return r; }
-    bool IsButton() const { return id == ID_REFRESH || id == ID_SETTINGS; }
+    bool IsButton() const { return id == ID_REFRESH || id == ID_SETTINGS || id == ID_OPTIONS || id == ID_BACK; }
+    bool IsToggle() const { return id == ID_TWATCH || id == ID_TSTART; }
+    bool IsRadio() const { return IsLevelId(id); }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** pp) override {
         if (iid == __uuidof(IUnknown) || iid == __uuidof(IRawElementProviderSimple)) *pp = static_cast<IRawElementProviderSimple*>(this);
         else if (iid == __uuidof(IRawElementProviderFragment)) *pp = static_cast<IRawElementProviderFragment*>(this);
         else if (iid == __uuidof(IInvokeProvider) && IsButton()) *pp = static_cast<IInvokeProvider*>(this);
+        else if (iid == __uuidof(IToggleProvider) && IsToggle()) *pp = static_cast<IToggleProvider*>(this);
+        else if (iid == __uuidof(ISelectionItemProvider) && IsRadio()) *pp = static_cast<ISelectionItemProvider*>(this);
         else { *pp = nullptr; return E_NOINTERFACE; }
         AddRef(); return S_OK;
     }
     HRESULT STDMETHODCALLTYPE get_ProviderOptions(ProviderOptions* o) override { *o = (ProviderOptions)(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading); return S_OK; }
-    HRESULT STDMETHODCALLTYPE GetPatternProvider(PATTERNID p, IUnknown** r) override { *r = nullptr; if (p == UIA_InvokePatternId && IsButton()) { *r = static_cast<IInvokeProvider*>(this); AddRef(); } return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetPatternProvider(PATTERNID p, IUnknown** r) override {
+        *r = nullptr;
+        if (p == UIA_InvokePatternId && IsButton()) *r = static_cast<IInvokeProvider*>(this);
+        else if (p == UIA_TogglePatternId && IsToggle()) *r = static_cast<IToggleProvider*>(this);
+        else if (p == UIA_SelectionItemPatternId && IsRadio()) *r = static_cast<ISelectionItemProvider*>(this);
+        if (*r) AddRef(); return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE GetPropertyValue(PROPERTYID pid, VARIANT* v) override {
         v->vt = VT_EMPTY; std::lock_guard<std::mutex> lk(g_rmx);
         int ri = id > 0 ? RowIndexLocked(id) : -1; if (id > 0 && ri < 0) return kNotAvailable;
-        bool row = id > 0, status = id == ID_STATUS, refresh = id == ID_REFRESH;
+        bool row = id > 0, status = id == ID_STATUS, refresh = id == ID_REFRESH, options = id == ID_OPTIONS;
         auto str = [&](const std::wstring& s) { v->vt = VT_BSTR; v->bstrVal = SysAllocString(s.c_str()); };
         auto boolean = [&](bool b) { v->vt = VT_BOOL; v->boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; };
         auto i4 = [&](int n) { v->vt = VT_I4; v->lVal = n; };
+        if (g_view == 1 && id < 0) {   // Settings page elements
+            int li = IsRadio() ? ID_LVL0 - id : -1; wchar_t lb[16] = L""; if (li >= 0) swprintf(lb, 16, L"%d%%", kLowChoices[li]);
+            const wchar_t* name = id == ID_BACK ? L"Back" : id == ID_TITLE ? L"Settings" : id == ID_TWATCH ? L"Low battery notifications" : id == ID_TSTART ? L"Start with Windows" : id == ID_STATUS ? g_status.c_str() : lb;
+            switch (pid) {
+            case UIA_NamePropertyId: str(name); break;
+            case UIA_ControlTypePropertyId: i4(IsRadio() ? UIA_RadioButtonControlTypeId : (id == ID_TITLE || id == ID_STATUS) ? UIA_TextControlTypeId : UIA_ButtonControlTypeId); break;
+            case UIA_AutomationIdPropertyId: str(id == ID_BACK ? L"Back" : id == ID_TITLE ? L"Title" : id == ID_TWATCH ? L"LowBatteryNotifications" : id == ID_TSTART ? L"StartWithWindows" : id == ID_STATUS ? L"Version" : std::wstring(L"LowBatteryLevel") + std::to_wstring(kLowChoices[li])); break;
+            case UIA_IsKeyboardFocusablePropertyId: boolean(id != ID_TITLE && id != ID_STATUS); break;
+            case UIA_HasKeyboardFocusPropertyId: boolean(g_ui.focus == id && GetFocus() == g_fly); break;
+            case UIA_HeadingLevelPropertyId: if (id == ID_TITLE) i4(80051 /*HeadingLevel1*/); break;
+            case UIA_HelpTextPropertyId: str(id == ID_TWATCH ? L"One alert per device when it runs low" : id == ID_TSTART ? L"Open BeforeEmpty when you sign in" : IsRadio() ? L"Low battery level. Devices at or below this show as low" : L""); break;
+            case UIA_PositionInSetPropertyId: if (IsRadio()) i4(li + 1); break;
+            case UIA_SizeOfSetPropertyId: if (IsRadio()) i4(4); break;
+            case UIA_IsOffscreenPropertyId: boolean(false); break;
+            }
+            return S_OK;
+        }
         switch (pid) {
-        case UIA_NamePropertyId: str(row ? g_rows[ri].spoken : status ? g_status : refresh ? L"Refresh" : L"Bluetooth & devices settings"); break;
+        case UIA_NamePropertyId: str(row ? g_rows[ri].spoken : status ? g_status : refresh ? L"Refresh" : options ? L"BeforeEmpty settings" : L"Bluetooth & devices settings"); break;
         case UIA_ControlTypePropertyId: i4(row ? UIA_ListItemControlTypeId : status ? UIA_TextControlTypeId : UIA_ButtonControlTypeId); break;
-        case UIA_AutomationIdPropertyId: str(row ? L"Device" + std::to_wstring(id) : status ? L"Status" : refresh ? L"Refresh" : L"BluetoothSettings"); break;
+        case UIA_AutomationIdPropertyId: str(row ? L"Device" + std::to_wstring(id) : status ? L"Status" : refresh ? L"Refresh" : options ? L"AppSettings" : L"BluetoothSettings"); break;
         case UIA_IsKeyboardFocusablePropertyId: boolean(!status); break;
         case UIA_HasKeyboardFocusPropertyId: boolean(!status && g_ui.focus == id && GetFocus() == g_fly); break;
         case UIA_IsOffscreenPropertyId: if (row) { const G::RectF& r = g_layout.rows[ri]; boolean(r.Y + r.Height - g_scroll <= 0 || r.Y - g_scroll >= g_layout.viewH); } else boolean(false); break;
         case UIA_PositionInSetPropertyId: if (row) i4(ri + 1); break;
         case UIA_SizeOfSetPropertyId: if (row) i4((int)g_rows.size()); break;
-        case UIA_HelpTextPropertyId: if (IsButton()) str(refresh ? L"Read all devices again" : L"Open Bluetooth & devices in Settings"); break;
+        case UIA_HelpTextPropertyId: if (IsButton()) str(refresh ? L"Read all devices again" : options ? L"Low battery notifications, low battery level, start with Windows" : L"Open Bluetooth & devices in Settings"); break;
         }
         return S_OK;
     }
@@ -1315,7 +1431,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE get_BoundingRectangle(UiaRect* r) override {
         G::RectF rc; { std::lock_guard<std::mutex> lk(g_rmx); if (!ElemRectLocked(id, rc)) return kNotAvailable;
-            if (id > 0) { float t = std::max(rc.Y, 0.f), b = std::min(rc.Y + rc.Height, g_layout.viewH); rc.Y = t; rc.Height = std::max(0.f, b - t); } }   // visible part only
+            if (id > 0 || (g_view == 1 && id != ID_STATUS)) { float t = std::max(rc.Y, 0.f), b = std::min(rc.Y + rc.Height, g_layout.viewH); rc.Y = t; rc.Height = std::max(0.f, b - t); } }   // visible part only
         POINT p{0, 0}; ClientToScreen(g_fly, &p);
         *r = UiaRect{p.x + rc.X * g_scale, p.y + rc.Y * g_scale, rc.Width * g_scale, rc.Height * g_scale}; return S_OK;
     }
@@ -1323,6 +1439,15 @@ public:
     HRESULT STDMETHODCALLTYPE SetFocus() override;
     HRESULT STDMETHODCALLTYPE get_FragmentRoot(IRawElementProviderFragmentRoot** r) override { *r = g_root; g_root->AddRef(); return S_OK; }
     HRESULT STDMETHODCALLTYPE Invoke() override { if (!IsButton() || !g_open) return kNotAvailable; ::Invoke(id); return S_OK; }
+    // IToggleProvider
+    HRESULT STDMETHODCALLTYPE Toggle() override { if (!IsToggle() || !g_open || g_view != 1) return kNotAvailable; ::Invoke(id); return S_OK; }
+    HRESULT STDMETHODCALLTYPE get_ToggleState(ToggleState* st) override { *st = (id == ID_TWATCH ? g_set.watch : g_startupOn) ? ToggleState_On : ToggleState_Off; return S_OK; }
+    // ISelectionItemProvider (one choice of four)
+    HRESULT STDMETHODCALLTYPE Select() override { if (!IsRadio() || !g_open || g_view != 1) return kNotAvailable; ::Invoke(id); return S_OK; }
+    HRESULT STDMETHODCALLTYPE AddToSelection() override { return Select(); }
+    HRESULT STDMETHODCALLTYPE RemoveFromSelection() override { return (HRESULT)0x80131509; }   // UIA_E_INVALIDOPERATION: one level is always selected
+    HRESULT STDMETHODCALLTYPE get_IsSelected(BOOL* sel) override { *sel = IsRadio() && g_set.low == kLowChoices[ID_LVL0 - id]; return S_OK; }
+    HRESULT STDMETHODCALLTYPE get_SelectionContainer(IRawElementProviderSimple** r) override { *r = nullptr; return S_OK; }
 };
 HRESULT RootProv::Navigate(NavigateDirection d, IRawElementProviderFragment** r) {
     *r = nullptr; auto o = UiaOrder();
@@ -1371,7 +1496,8 @@ static void EnsureTooltips(const Theme& t) {
         HANDLE ctx = pCreate ? pCreate(&ac) : INVALID_HANDLE_VALUE; ULONG_PTR cookie = 0; bool act = ctx != INVALID_HANDLE_VALUE && pActivate && pActivate(ctx, &cookie);
         INITCOMMONCONTROLSEX ic{sizeof ic, ICC_WIN95_CLASSES}; InitCommonControlsEx(&ic);
         g_tt = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0, 0, 0, 0, g_fly, nullptr, g_hi, nullptr);
-        for (UINT id = 1; id <= 2; id++) { TTTOOLINFOW ti{}; ti.cbSize = sizeof ti; ti.uFlags = TTF_SUBCLASS; ti.hwnd = g_fly; ti.uId = id; ti.lpszText = (LPWSTR)(id == 1 ? L"Refresh" : L"Bluetooth & devices settings"); SendMessageW(g_tt, TTM_ADDTOOLW, 0, (LPARAM)&ti); }
+        const wchar_t* tips[3] = {L"Refresh", L"Bluetooth & devices settings", L"BeforeEmpty settings"};
+        for (UINT id = 1; id <= 3; id++) { TTTOOLINFOW ti{}; ti.cbSize = sizeof ti; ti.uFlags = TTF_SUBCLASS; ti.hwnd = g_fly; ti.uId = id; ti.lpszText = (LPWSTR)tips[id - 1]; SendMessageW(g_tt, TTM_ADDTOOLW, 0, (LPARAM)&ti); }
         if (act && pDeactivate) pDeactivate(0, cookie);
         auto pRelease = (void(WINAPI*)(HANDLE))GetProcAddress(k32, "ReleaseActCtx"); if (ctx != INVALID_HANDLE_VALUE && pRelease) pRelease(ctx);
     }
@@ -1380,14 +1506,36 @@ static void EnsureTooltips(const Theme& t) {
 }
 static void UpdateTooltipRects() {
     if (!g_tt) return; std::lock_guard<std::mutex> lk(g_rmx);
-    const G::RectF* b[2] = {&g_layout.btnRefresh, &g_layout.btnSettings};
-    for (UINT id = 1; id <= 2; id++) { const G::RectF& r = *b[id - 1]; TTTOOLINFOW ti{}; ti.cbSize = sizeof ti; ti.hwnd = g_fly; ti.uId = id;
+    const G::RectF* b[3] = {&g_layout.btnRefresh, &g_layout.btnSettings, &g_layout.btnOptions};
+    for (UINT id = 1; id <= 3; id++) { const G::RectF& r = *b[id - 1]; TTTOOLINFOW ti{}; ti.cbSize = sizeof ti; ti.hwnd = g_fly; ti.uId = id;
         ti.rect = RECT{(LONG)(r.X * g_scale), (LONG)(r.Y * g_scale), (LONG)((r.X + r.Width) * g_scale), (LONG)((r.Y + r.Height) * g_scale)}; SendMessageW(g_tt, TTM_NEWTOOLRECTW, 0, (LPARAM)&ti); }
 }
 static void OpenSettings() { CloseFlyout(); ShellExecuteW(nullptr, L"open", L"ms-settings:bluetooth", nullptr, nullptr, SW_SHOWNORMAL); }
+static bool StartsWithWindows();
+static void SetView(int v, bool byKeyboard) {   // the gear swaps the panel content to Settings; Back (or Esc) returns
+    if (v == g_view) return;
+    g_view = v; g_scroll = 0; g_ui.hot = g_ui.pressed = ID_NONE;
+    if (v == 1) g_startupOn = StartsWithWindows();
+    ApplySize(); Snap sn; std::vector<Row> rows; LayoutOut L; SyncRows(sn, rows, L);
+    g_ui.focus = v == 1 ? (byKeyboard ? ID_TWATCH : ID_NONE) : (byKeyboard ? ID_OPTIONS : ID_NONE); g_ui.focusVisible = byKeyboard;
+    InvalidateRect(g_fly, nullptr, FALSE); RaiseChildrenChanged(); RaiseFocus();
+}
+static void RaiseToggleChanged(int id, bool was) {   // Narrator hears "on" / "off" after Space or a click
+    if (!UiaClientsAreListening()) return; Elem* e = new Elem(id); VARIANT a{}, b{}; a.vt = b.vt = VT_I4; a.lVal = was ? ToggleState_On : ToggleState_Off; b.lVal = was ? ToggleState_Off : ToggleState_On;
+    UiaRaiseAutomationPropertyChangedEvent(e, UIA_ToggleToggleStatePropertyId, a, b); e->Release();
+}
 static void Invoke(int id) {
     if (id == ID_REFRESH) { KickAll(true); InvalidateRect(g_fly, nullptr, FALSE); }
     else if (id == ID_SETTINGS) OpenSettings();
+    else if (id == ID_OPTIONS) SetView(1, g_ui.focusVisible);
+    else if (id == ID_BACK) SetView(0, g_ui.focusVisible);
+    else if (id == ID_TWATCH) { bool was = g_set.watch; SendMessageW(g_msg, WM_COMMAND, IDM_WATCH, 0); RaiseToggleChanged(id, was); }
+    else if (id == ID_TSTART) { bool was = g_startupOn; SendMessageW(g_msg, WM_COMMAND, IDM_STARTUP, 0); g_startupOn = StartsWithWindows(); RaiseToggleChanged(id, was); }
+    else if (IsLevelId(id)) {
+        SendMessageW(g_msg, WM_COMMAND, IDM_LOW0 + (ID_LVL0 - id), 0);
+        if (UiaClientsAreListening()) { Elem* e = new Elem(id); UiaRaiseAutomationEvent(e, UIA_SelectionItem_ElementSelectedEventId); e->Release(); }
+    }
+    if (g_view == 1) InvalidateRect(g_fly, nullptr, FALSE);
 }
 static void MoveFocus(int delta) {   // delta: +-1 step, +-2 first / last
     auto o = FocusOrder(); int n = (int)o.size(); auto it = std::find(o.begin(), o.end(), g_ui.focus);
@@ -1403,7 +1551,8 @@ static LRESULT CALLBACK FlyProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_GETOBJECT: if ((LONG)l == UiaRootObjectId && g_root) return UiaReturnRawElementProvider(h, w, l, g_root); break;
     case WM_KEYDOWN:
         switch (w) {
-        case VK_ESCAPE: CloseFlyout(); return 0;
+        case VK_ESCAPE: if (g_view == 1) SetView(0, true); else CloseFlyout(); return 0;   // Esc steps back out of Settings first
+        case VK_BACK: if (g_view == 1) { SetView(0, true); return 0; } break;
         case VK_TAB: MoveFocus(GetKeyState(VK_SHIFT) < 0 ? -1 : 1); return 0;
         case VK_DOWN: case VK_RIGHT: MoveFocus(1); return 0;
         case VK_UP: case VK_LEFT: MoveFocus(-1); return 0;
@@ -1468,7 +1617,7 @@ static void OpenFlyout(bool byKeyboard) {
         std::lock_guard<std::mutex> lk(g_mx); g_m.gattBusy = true;
         for (auto& dv : g_m.devs) { for (auto& v : dv.v) { v.src = 0; v.chg = false; } dv.state = dv.src == S_BT ? RX_IDLE : RX_READING; }
     }
-    g_ui = UiState{}; g_scroll = 0;
+    g_ui = UiState{}; g_scroll = 0; g_view = 0;
     g_open = true; g_openTick = GetTickCount64(); g_target = RECT{};
     if (reread) KickAll();
     { Snap sn; std::vector<Row> rows; LayoutOut L; SyncRows(sn, rows, L); if (byKeyboard) { g_ui.focus = rows.empty() ? ID_REFRESH : rows.front().id; g_ui.focusVisible = true; } }
@@ -1699,19 +1848,14 @@ static void CheckNotifications() {   // UI thread, after reads settle
     else if (due.size() > 1) { std::wstring t; for (auto& d : due) t += (t.empty() ? L"" : L"\n") + d.name + (d.part.empty() ? L"" : L" " + Lower(d.part)) + L": " + d.pct; Balloon(L"Low batteries", t); }
 }
 
-static void ShowMenu(int x, int y) {
-    HMENU m = CreatePopupMenu(), lvl = CreatePopupMenu();
+static void ShowMenu(int x, int y) {   // tray right-click: just the essentials; settings live in the panel (gear)
+    HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, IDM_REFRESH, L"&Refresh");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (g_set.watch ? MF_CHECKED : 0), IDM_WATCH, L"Low battery &notifications");
-    for (int i = 0; i < 4; i++) { wchar_t b[8]; swprintf(b, 8, L"%d%%", kLowChoices[i]); AppendMenuW(lvl, MF_STRING, IDM_LOW0 + i, b); if (kLowChoices[i] == g_set.low) CheckMenuRadioItem(lvl, IDM_LOW0, IDM_LOW0 + 3, IDM_LOW0 + i, MF_BYCOMMAND); }
-    wchar_t lvlText[48]; swprintf(lvlText, 48, L"Low battery &level (%d%%)", g_set.low); AppendMenuW(m, MF_POPUP, (UINT_PTR)lvl, lvlText);
-    AppendMenuW(m, MF_STRING | (StartsWithWindows() ? MF_CHECKED : 0), IDM_STARTUP, L"&Start with Windows");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_EXIT, L"E&xit");
     SetForegroundWindow(g_msg);
     TrackPopupMenuEx(m, TPM_RIGHTBUTTON | (GetSystemMetrics(SM_MENUDROPALIGNMENT) ? TPM_LEFTALIGN : TPM_RIGHTALIGN) | TPM_BOTTOMALIGN, x, y, g_msg, nullptr);
-    PostMessageW(g_msg, WM_NULL, 0, 0); DestroyMenu(m);   // destroys the submenu too
+    PostMessageW(g_msg, WM_NULL, 0, 0); DestroyMenu(m);
 }
 
 // ================================================================ dev helpers: screenshot / icon sheet
@@ -1796,6 +1940,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (dev && cmd == L"bgread") BackgroundRead();   // dev: run one monitoring read now
         else if (dev && cmd.rfind(L"cmd:", 0) == 0) PostMessageW(h, WM_COMMAND, (WPARAM)_wtoi(cmd.c_str() + 4), 0);   // dev: a tray-menu command
         else if (dev && cmd.rfind(L"balloon:", 0) == 0) { g_balloonFlags = (DWORD)wcstoul(cmd.c_str() + 8, nullptr, 16); Balloon(L"BeforeEmpty test", L"Notification test"); }   // dev
+        else if (dev && cmd == L"settings") { if (g_open) SetView(1, false); }   // dev: Settings page for screenshots
         else if (dev && cmd == L"menu") { POINT p; GetCursorPos(&p); PostMessageW(h, WM_TRAY, MAKEWPARAM(p.x, p.y), WM_CONTEXTMENU); }   // dev: the tray menu at the cursor
         else if (dev && cmd.rfind(L"shot:", 0) == 0) ShotFlyout(cmd.substr(5));
         else if (dev && cmd.rfind(L"key:", 0) == 0 && g_fly) SendMessageW(g_fly, WM_KEYDOWN, (WPARAM)_wtoi(cmd.c_str() + 4), 0);   // dev: drive keyboard focus for UIA checks
@@ -1827,7 +1972,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
         else if (a == L"--key" && i + 1 < argc) cmd = std::wstring(L"key:") + argv[++i];
         else if (a == L"--wheel" && i + 1 < argc) cmd = std::wstring(L"wheel:") + argv[++i];
         else if (a == L"--command" && i + 1 < argc) cmd = std::wstring(L"cmd:") + argv[++i];
-        else if (a == L"--menu") cmd = L"menu";
+        else if (a == L"--menu") cmd = L"menu"; else if (a == L"--settings") cmd = L"settings";
         else if (a == L"--balloon" && i + 1 < argc) cmd = std::wstring(L"balloon:") + argv[++i];
         else if (a == L"--text-scale" && i + 1 < argc) g_tsForced = std::clamp((float)_wtof(argv[++i]), 1.f, 2.25f);
         else if (a == L"--watch-interval" && i + 1 < argc) g_watchMs = (UINT)std::clamp(_wtoi(argv[++i]), 10, 3600) * 1000;   // dev: measure monitoring with a short interval
