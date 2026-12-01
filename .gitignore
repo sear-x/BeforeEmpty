@@ -1,3 +1,24 @@
 bin/
 *.exe
 *.log
+
+# Local AI workflow & scratch files
+.claude/
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+.cursor/
+.cursorrules
+.impeccable/
+.playwright/
+.playwright-cli/
+OPUS_START_PROMPT.md
+WORKFLOW.md
+workflow_opus.md
+STATE.md
+DECISIONS.md
+DEVELOPMENT_STATE.md
+REQUIREMENTS_REGISTER.md
+PRODUCT.md
+docs/HANDOFF.md
+NOTES.md

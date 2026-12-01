@@ -7,7 +7,7 @@ A tiny Windows 11 tray app that shows the battery of your wireless peripherals (
   <img src="docs/light.png" alt="BeforeEmpty flyout, light theme" width="360">
 </p>
 
-- Native Win32 + Direct2D, one ~450 KB `.exe`, no installer, no runtime, no admin rights, no network, no telemetry.
+- Native Win32 + Direct2D, one ~520 KB `.exe`, no installer, no runtime, no admin rights, no network, no telemetry.
 - **Zero work while idle** by default: nothing is polled. Devices are read only when you open the panel (or press Refresh; re-opening within 3 seconds reuses the readings just taken). Measured: ~4 MB private memory before the first open, ~10 MB after, 0 CPU while idle.
 - **Optional low battery notifications** (off by default, see below): one Windows notification per device when it runs low, at a measured cost of 0 CPU between checks.
 - Looks like it shipped with Windows 11: Quick Settings–style panel, follows light / dark mode, your accent colour, transparency, high contrast and per-monitor DPI.
