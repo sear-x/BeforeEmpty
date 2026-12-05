@@ -62,7 +62,7 @@ enum { IDM_REFRESH = 101, IDM_EXIT = 102, IDM_WATCH = 103, IDM_STARTUP = 104, ID
 static const int kLowChoices[] = {10, 15, 20, 30};
 static const wchar_t* kMsgClass = L"BeforeEmptyTrayMsg";
 static const wchar_t* kFlyClass = L"BeforeEmptyFlyout";
-static const wchar_t* kVersion = L"1.1.1";
+static const wchar_t* kVersion = L"1.1.2";
 static const float kBaseW = 360.f;             // flyout width (DIP) at 100 % text size, same as Quick Settings
 static const float kPad = 16.f;                // horizontal padding
 static const int64_t kWeek = 7 * 24 * 3600;
@@ -558,7 +558,7 @@ static void MouseWork() {
     if (!got) { Log(L"atk mouse: %ls", sendFailed ? L"send failed" : L"no reply (asleep)"); StoreRx(kAtkMouse, sendFailed ? RX_FAIL : RX_ASLEEP, 0, false); return; }
     int pct = r[9] & 0x7F, link = r[10];
     // r[9] bit 7 was documented as "charging" but stayed set while the battery drained (verified 2026-11-25): not trusted, never shown.
-    Log(L"atk mouse: raw=%02x pct=%d link=%d", r[9], pct, link);
+    { wchar_t hx[3 * 64 + 1] = {0}; for (size_t i = 0; i < r.size() && i < 64; i++) swprintf(hx + 3 * i, 4, L"%02x ", r[i]); Log(L"atk mouse: raw=%02x pct=%d link=%d reply=%ls", r[9], pct, link, hx); }
     if (link == 0) StoreRx(kAtkMouse, RX_ASLEEP, 0, false); else if (pct > 100) StoreRx(kAtkMouse, RX_FAIL, 0, false); else StoreRx(kAtkMouse, RX_OK, pct, false);
 }
 // Keyboard receiver 320F:5088 ("ATK V75X 2.4G Dongle"), vendor collection 0xFF1C/0x92: output report [04 cnt_lo cnt_hi 1A 00..] (power_info), reply matched by counter.
@@ -699,10 +699,11 @@ static Job g_enumJob(EnumWork), g_gattJob(GattWork), g_mouseJob(MouseWork), g_kb
 static bool EnumBusy() { return g_enumJob.busy.load(); }
 static bool AnyBusy() { return g_enumJob.busy || g_gattJob.busy || g_mouseJob.busy || g_kbJob.busy || g_hidJob.busy || g_fixJob.busy; }
 static ULONGLONG g_lastKick = 0;
-// One read per open; a user Refresh re-reads only when nothing is running and the last read is >= 3 s old (never a burst of device requests).
+// One read per open. A user Refresh always reads again: a job still running finishes and then runs once more (Kick's "again"),
+// so a Refresh pressed while the first read is still in progress is never dropped; repeats within 1 s are one press (never a burst of device requests).
 static bool KickAll(bool user = false) {
     ULONGLONG now = GetTickCount64();
-    if (user && (AnyBusy() || now - g_lastKick < 3000)) return false;
+    if (user && now - g_lastKick < 1000) return false;
     g_lastKick = now;
     { std::lock_guard<std::mutex> lk(g_mx); g_m.pending = true; }
     if (g_fixture) { Kick(g_fixJob); return true; }
@@ -1905,7 +1906,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_COMMAND: {
         int id = LOWORD(w);
         if (id == IDM_EXIT) DestroyWindow(h);
-        else if (id == IDM_REFRESH) { if (g_open) { KickAll(true); InvalidateRect(g_fly, nullptr, FALSE); } else { if (!AnyBusy()) g_lastKick = 0; OpenFlyout(false); } }   // the menu closed the panel: read again
+        else if (id == IDM_REFRESH) { if (g_open) { KickAll(true); InvalidateRect(g_fly, nullptr, FALSE); } else { g_lastKick = 0; OpenFlyout(false); } }   // the menu closed the panel: read again
         else if (id == IDM_WATCH) { g_set.watch = !g_set.watch; SaveSettings(); SyncMonitor(); Log(L"monitoring %ls", g_set.watch ? L"on" : L"off"); }
         else if (id == IDM_STARTUP) SetStartWithWindows(!StartsWithWindows());
         else if (id >= IDM_LOW0 && id < IDM_LOW0 + 4) { g_set.low = kLowChoices[id - IDM_LOW0]; SaveSettings(); UpdateTip(); if (g_open) InvalidateRect(g_fly, nullptr, FALSE); }

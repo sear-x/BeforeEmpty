@@ -36,7 +36,7 @@ Readings are taken only when the flyout opens or refreshes (re-opening within 3 
 | True-wireless earbuds (Left / Right) | Dual GATT Battery Services tagged via Presentation Format (`0x010D` / `0x010E`) | Supports split L/R reporting (e.g. Qualcomm-based earbuds) |
 | Earbuds charging case (and L/R) | Passive Google Fast Pair BLE advertisement scanning | Scanned only while panel is open, for paired devices only |
 | Standard USB / 2.4 GHz wireless receivers | HID *Get Report* for Generic Device Controls / Battery Strength (`0x06` / `0x20`) | Read-only, once per panel open |
-| ATK 2.4 GHz receivers (mouse `373B:10F0`, V75X keyboard `320F:5088`) | Built-in read-only vendor profiles (`MouseWork`, `KbWork` in `src/main.cpp`) | Mouse query retries up to 3 times if unanswered |
+| ATK 2.4 GHz receivers (mouse `373B:10F0`, V75X keyboard `320F:5088`) | Built-in read-only vendor profiles (`MouseWork`, `KbWork` in `src/main.cpp`) | Mouse query retries up to 3 times if unanswered. The mouse reports no charging state and keeps reporting its last level while on charge; the new level appears after unplugging |
 
 Receivers using proprietary protocols that omit standard HID Battery Strength (such as Logitech Unifying/Bolt or Razer receivers) are not supported. Read-only vendor profile contributions are welcome.
 
@@ -61,7 +61,7 @@ Low battery alerts are disabled by default. Turning on **Low battery notificatio
 ## Controls
 
 - **Open / Close:** Click the tray icon (or focus and press `Enter`); click outside or press `Esc` to dismiss.
-- **Keyboard Navigation:** `Tab` and arrow keys move focus, `Enter` activates controls, `F5` refreshes readings.
+- **Keyboard Navigation:** `Tab` and arrow keys move focus, `Enter` activates controls, `F5` or the Refresh button reads every device again (even while the first read is still running).
 - **Settings View:** Select the footer gear button to toggle **Low battery notifications**, **Start with Windows**, and **Low battery level** (`Back` or `Esc` returns to devices).
 - **Tray Context Menu:** Right-click the tray icon for **Refresh** and **Exit**. Hover tooltip lists the app name plus any low device (with a small red badge on the tray icon while low).
 
